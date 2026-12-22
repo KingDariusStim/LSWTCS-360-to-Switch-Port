@@ -62,8 +62,12 @@ uint64_t hash_ucode(const uint32_t* p, uint32_t n) {
 // Last shader seen per (ucode pointer, size, type) with a copy of its guest bytes: a draw reusing the
 // shader at the same address is verified with one memcmp instead of re-hashing the whole ucode with a
 // serial FNV chain (VS + PS on every draw was most of lsw_gpu_prepare). LSWTCS_UCODEMEMO=0 disables.
-struct UcodeMemo { std::vector<uint32_t> be; DxbcShader* shader; };
-std::unordered_map<uint64_t, UcodeMemo>& ucode_memo() { static auto* m = new std::unordered_map<uint64_t, UcodeMemo>(); return *m; }
+// Direct-mapped and bounded (4096 slots): the game places shader ucode at ever-new guest addresses, so the
+// unordered_map keyed by address grew without bound (~37 entries per frame; on the Switch ~400 MB in an hour and a
+// std::bad_alloc, 2026-11-04). A slot collision only costs the one re-hash the memo would have saved.
+struct UcodeMemo { uint64_t key = 0; std::vector<uint32_t> be; DxbcShader* shader = nullptr; };
+constexpr unsigned kUcodeMemoBits = 12;
+static UcodeMemo g_ucode_memo[1u << kUcodeMemoBits];
 
 DxbcShader* get_shader(xenos::ShaderType type, const uint32_t* ucode_be, uint32_t dwords) {
   BridgeState& b = bridge();
@@ -72,8 +76,10 @@ DxbcShader* get_shader(xenos::ShaderType type, const uint32_t* ucode_be, uint32_
                         (type == xenos::ShaderType::kPixel ? 0x8000000000000000ull : 0);
   UcodeMemo* memo = nullptr;
   if (memo_on) {
-    memo = &ucode_memo()[mkey];
-    if (memo->shader && memo->be.size() == dwords && std::memcmp(memo->be.data(), ucode_be, dwords * 4u) == 0) return memo->shader;
+    memo = &g_ucode_memo[(mkey * 0x9E3779B97F4A7C15ull) >> (64 - kUcodeMemoBits)];
+    if (memo->key == mkey && memo->shader && memo->be.size() == dwords &&
+        std::memcmp(memo->be.data(), ucode_be, dwords * 4u) == 0) return memo->shader;
+    memo->key = mkey;
   }
   uint64_t key = hash_ucode(ucode_be, dwords) ^ (type == xenos::ShaderType::kPixel ? 0x8000000000000000ull : 0);
   DxbcShader* raw;

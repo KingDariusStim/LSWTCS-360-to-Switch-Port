@@ -1,6 +1,7 @@
 // Switch platform layer: process entry, data directory, env file, logging, guest memory window,
 // thread stacks. GPU / audio backends live in their own files (null_backends.cpp for M2).
 #include <switch.h>
+#include <malloc.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -14,6 +15,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <new>
 #include <typeinfo>
 
 #ifndef LSW_DATA_DIR
@@ -25,8 +27,47 @@ extern int lsw_runtime_main();
 
 namespace {
 FILE* g_stdout_log;
+extern "C" FILE* lsw_usblink_stdout_tee(const char* sd_path);   // usb_link.cpp
+extern "C" void lsw_usblink_start();
+extern "C" void lsw_usblink_flush_sd();   // usb_link.cpp: the log ring onto the SD now (crash handler, exit)
 
 uint64_t info_u64(uint32_t id) { uint64_t v = 0; svcGetInfo(&v, id, CUR_PROCESS_HANDLE, 0); return v; }
+}  // namespace
+// ---- clocks ---------------------------------------------------------------------------------
+// The hub frame is memory-bandwidth-bound on the GPU (2026-12-21: resolves, composites and full-screen passes run at
+// ~1.5-2 Gpx/s, 19.4 ms of GPU per frame), so the GPU and EMC clocks set the frame rate directly. Reported at boot
+// and every 30 s of replays ([NX] clocks). LSWTCS_CLK_CPU / LSWTCS_CLK_GPU / LSWTCS_CLK_EMC = MHz (opt-in, user's call:
+// heat and battery) ask clkrst for those rates, as RetroArch and sys-clk do; the system may clamp them.
+static bool clk_init() { static int ok = -1; if (ok < 0) ok = R_SUCCEEDED(clkrstInitialize()) ? 1 : 0; return ok == 1; }
+static const PcvModuleId kClkMods[3] = {PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC};
+static const char* const kClkNames[3] = {"CPU", "GPU", "EMC"};
+extern "C" void lsw_clocks_report(const char* when) {
+    if (!clk_init()) { printf("[NX] clocks (%s): clkrst unavailable\n", when); return; }
+    u32 hz[3] = {};
+    for (int i = 0; i < 3; ++i) { ClkrstSession ss; if (R_SUCCEEDED(clkrstOpenSession(&ss, kClkMods[i], 3))) { clkrstGetClockRate(&ss, &hz[i]); clkrstCloseSession(&ss); } }
+    printf("[NX] clocks (%s): CPU %u MHz, GPU %u MHz, EMC %u MHz, %s\n", when, hz[0] / 1000000u, hz[1] / 1000000u, hz[2] / 1000000u,
+           appletGetOperationMode() == AppletOperationMode_Console ? "docked" : "handheld");
+    fflush(stdout);
+}
+extern "C" void lsw_clocks_setup(void) {
+    lsw_clocks_report("boot");
+    static const char* const kEnv[3] = {"LSWTCS_CLK_CPU", "LSWTCS_CLK_GPU", "LSWTCS_CLK_EMC"};
+    bool any = false;
+    for (int i = 0; i < 3; ++i) {
+        const char* e = getenv(kEnv[i]);
+        if (!e || !*e) continue;
+        const u32 mhz = u32(strtoul(e, nullptr, 10));
+        if (!mhz || !clk_init()) continue;
+        ClkrstSession ss;
+        if (R_FAILED(clkrstOpenSession(&ss, kClkMods[i], 3))) { printf("[NX] %s: clkrst session failed\n", kEnv[i]); continue; }
+        const Result rc = clkrstSetClockRate(&ss, mhz * 1000000u);
+        clkrstCloseSession(&ss);
+        printf("[NX] %s=%u MHz: clkrstSetClockRate rc 0x%X\n", kEnv[i], mhz, rc);
+        any = true;
+    }
+    if (any) lsw_clocks_report("after LSWTCS_CLK_*");
+}
+namespace {
 
 // env.txt: one NAME=VALUE per line, '#' comments. Replaces the PC launch scripts' environment.
 void load_env_file(const char* path) {
@@ -49,6 +90,7 @@ void load_env_file(const char* path) {
     }
     fclose(f);
     printf("[NX] %d env settings from %s\n", n, path);
+    lsw_clocks_setup();
 }
 }  // namespace
 
@@ -64,33 +106,104 @@ extern "C" int __real_pthread_create(pthread_t*, const pthread_attr_t*, void* (*
 // Mesa queues) are not affected. Pinned threads get priority 0x2C: below the audio output thread (0x2B, also core 2;
 // with LSWTCS_GLPIPE the worker spins in nouveau's GPU fence wait, which made audio extremely choppy on hardware,
 // 2026-10-09) and above the core-2 shader-compile worker (0x2D): Horizon does not time-slice equal priorities.
+extern "C" void _start();                 // NRO load base (offsets in the log are relative to it)
+extern "C" int lsw_rp_thread_heap_id(void);   // rpmalloc_switch.c
 static thread_local int g_new_thread_core = -1;
 extern "C" void lsw_set_new_thread_core(int core) { g_new_thread_core = core; }
 namespace {
-struct PinnedStart { void* (*fn)(void*); void* arg; int core; };
+struct PinnedStart { void* (*fn)(void*); void* arg; int core; uint32_t n; u64 by[4]; };
+// Thread table for the [RPM] heaps lines: the per-thread printf below is lost when several threads start at once
+// (2026-11-04 hardware log kept 7 of 21), so lsw_thread_table_print() reprints the whole table from the render thread.
+struct ThreadRec { u64 fn; u64 by[4]; int heap; int core; u32 handle; };
+constexpr uint32_t kThreadTab = 128;
+ThreadRec g_thread_tab[kThreadTab];
+std::atomic<uint32_t> g_thread_tab_n{0};
 void* pinned_start(void* p) {
     PinnedStart s = *static_cast<PinnedStart*>(p);
     delete static_cast<PinnedStart*>(p);
-    const Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, s.core, 1u << s.core);
-    const Result rp = svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2C);
-    printf("[NX] new thread pinned to core %d, priority 0x2C (rc 0x%X / 0x%X)\n", s.core, rc, rp);
+    if (s.core >= 0) {
+        const Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, s.core, 1u << s.core);
+        const Result rp = svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2C);
+        printf("[NX] new thread pinned to core %d, priority 0x2C (rc 0x%X / 0x%X)\n", s.core, rc, rp);
+    }
+    // Thread function offset (addr2line names it; std::thread's is always execute_native_thread_routine, so the
+    // creator's frames follow) and rpmalloc heap id: matches the [RPM] "heaps" entries.
+    const int heap = lsw_rp_thread_heap_id();
+    if (s.n < kThreadTab) {
+        ThreadRec& r = g_thread_tab[s.n];
+        r.fn = (u64)s.fn - (u64)&_start; for (int i = 0; i < 4; ++i) r.by[i] = s.by[i];
+        r.heap = heap; r.core = s.core; r.handle = threadGetCurHandle();
+        uint32_t want = s.n + 1, cur = g_thread_tab_n.load();
+        while (cur < want && !g_thread_tab_n.compare_exchange_weak(cur, want)) {}
+    }
+    printf("[NX] thread #%u fn=+0x%llX by +0x%llX +0x%llX +0x%llX +0x%llX rp heap %d\n", s.n,
+           (unsigned long long)((u64)s.fn - (u64)&_start), (unsigned long long)s.by[0], (unsigned long long)s.by[1],
+           (unsigned long long)s.by[2], (unsigned long long)s.by[3], heap);
     fflush(stdout);
     return s.fn(s.arg);
 }
 }  // namespace
+// Reprint the thread table when it grew since the last call (from the render thread's [NXMEM] report).
+extern "C" void lsw_thread_table_print(void) {
+    static uint32_t printed = 0;
+    const uint32_t n = g_thread_tab_n.load();
+    if (n == printed) return;
+    for (uint32_t i = 0; i < n && i < kThreadTab; ++i) {
+        const ThreadRec& r = g_thread_tab[i];
+        if (!r.fn) continue;
+        printf("[NX] thread #%u fn=+0x%llX by +0x%llX +0x%llX +0x%llX +0x%llX rp heap %d\n", i, (unsigned long long)r.fn,
+               (unsigned long long)r.by[0], (unsigned long long)r.by[1], (unsigned long long)r.by[2],
+               (unsigned long long)r.by[3], r.heap);
+    }
+    printed = n;
+    fflush(stdout);
+}
+namespace {
+// Return addresses of the thread creator (frame-pointer chain from __wrap_pthread_create: frame 0 is its own,
+// so out[0] is pthread_create's caller, e.g. std::thread's constructor, then that one's callers).
+__attribute__((noinline)) void creator_frames(u64* out, int n) {
+    const u64 b = (u64)&_start;
+    u64 fp = (u64)__builtin_frame_address(0);
+    for (int i = 0; i < n; ++i) out[i] = 0;
+    int k = 0;
+    for (int d = 0; d < n + 1 && fp && !(fp & 15); ++d) {
+        const u64 next = ((u64*)fp)[0], ret = ((u64*)fp)[1];
+        if (d >= 1) out[k++] = ret - b;   // frame 0 = creator_frames itself; frame 1's return is pthread_create's caller
+        if (next <= fp || next - fp > (1u << 20)) break;
+        fp = next;
+    }
+}
+}  // namespace
+// Host threads ever created: detached ones are never reclaimed (__wrap_pthread_detach below) and each keeps its
+// kMinStack stack, so a count that keeps rising is a heap leak of 8 MB per thread ([NXMEM]).
+static std::atomic<uint32_t> g_threads_created{0};
+extern "C" uint32_t lsw_threads_created() { return g_threads_created.load(); }
+// Heap state for [NXMEM] and the bad_alloc log: newlib's sbrk arena (the libnx heap), bytes in use, free in the arena.
+extern "C" void lsw_heap_stats(uint64_t* arena, uint64_t* used, uint64_t* free_bytes) {
+    const struct mallinfo mi = mallinfo();
+    *arena = uint64_t(mi.arena); *used = uint64_t(mi.uordblks); *free_bytes = uint64_t(mi.fordblks);
+}
+// Process-wide memory as the kernel sees it (heap + code + stacks + GPU/nvmap allocations), for the same line.
+extern "C" void lsw_process_mem(uint64_t* used, uint64_t* total) {
+    *used = info_u64(InfoType_UsedMemorySize);
+    *total = info_u64(InfoType_TotalMemorySize);
+}
+// rpmalloc_switch.c: allocator breakdown (live / cached / slack, top call sites) and the calling thread's heap id.
+extern "C" void lsw_rpmalloc_report(int level);
+extern "C" int lsw_rp_thread_heap_id(void);
 extern "C" int __wrap_pthread_create(pthread_t* t, const pthread_attr_t* attr, void* (*fn)(void*), void* arg) {
+    g_threads_created.fetch_add(1);
     pthread_attr_t a;
     if (attr) a = *attr; else pthread_attr_init(&a);
     size_t sz = 0;
     pthread_attr_getstacksize(&a, &sz);
     if (sz < kMinStack) pthread_attr_setstacksize(&a, kMinStack);
     int rc;
-    if (const int core = g_new_thread_core; core >= 0) {
-        auto* s = new PinnedStart{fn, arg, core};
+    {   // every thread goes through pinned_start: it logs the thread function + rpmalloc heap id (core -1 = no pin)
+        auto* s = new PinnedStart{fn, arg, g_new_thread_core, g_threads_created.load(), {}};
+        creator_frames(s->by, 4);
         rc = __real_pthread_create(t, &a, pinned_start, s);
         if (rc) delete s;
-    } else {
-        rc = __real_pthread_create(t, &a, fn, arg);
     }
     if (!attr) pthread_attr_destroy(&a);
     return rc;
@@ -161,6 +274,67 @@ extern "C" void lsw_core_load_start() {
     fflush(stdout);
 }
 // [SCHEDPROF] cpu= (kernel_stubs.cpp): the calling thread's handle, and a thread's CPU time across all cores.
+// USB `threads`: every pinned host thread with its CPU time since the previous call (core load by thread).
+extern "C" void lsw_thread_cpu_table_print(void) {
+    static uint64_t last[kThreadTab], t_last = 0;
+    const uint64_t now = armTicksToNs(armGetSystemTick());
+    const double span = t_last ? double(now - t_last) : 0.0;
+    const uint32_t n = g_thread_tab_n.load();
+    printf("[THREADS] %u host threads, window %.1f s (cpu %% of one core over the window; fn offsets: addr2line)\n",
+           n < kThreadTab ? n : kThreadTab, span / 1e9);
+    for (uint32_t i = 0; i < n && i < kThreadTab; ++i) {
+        const ThreadRec& r = g_thread_tab[i];
+        if (!r.handle) continue;
+        uint64_t ticks = 0;
+        if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, r.handle, UINT64_MAX))) continue;
+        const uint64_t cpu = armTicksToNs(ticks);
+        const double pct = (span > 0 && cpu >= last[i]) ? 100.0 * double(cpu - last[i]) / span : -1.0;
+        printf("[THREADS]   #%u core %d fn=+0x%llX by +0x%llX cpu total %.1f s, window %.1f %%\n", i, r.core,
+               (unsigned long long)r.fn, (unsigned long long)r.by[0], double(cpu) / 1e9, pct);
+        last[i] = cpu;
+    }
+    t_last = now;
+}
+extern "C" int lsw_thread_tab_count() { const uint32_t n = g_thread_tab_n.load(); return int(n < kThreadTab ? n : kThreadTab); }
+extern "C" uint32_t lsw_thread_tab_handle(int i) { return (i >= 0 && uint32_t(i) < kThreadTab) ? g_thread_tab[i].handle : 0; }
+extern "C" uint64_t lsw_thread_tab_fn(int i) { return (i >= 0 && uint32_t(i) < kThreadTab) ? g_thread_tab[i].fn : 0; }
+
+// Sampling profiler thread (kernel_stubs.cpp sampleprof_loop): above every worker on its core so a 1 ms sleep really
+// wakes it 1 ms later, whatever the glthread worker or a compile is doing there.
+extern "C" void lsw_profiler_thread_setup() {
+    const Result rc = svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2A);
+    printf("[NX] sampling profiler thread priority 0x2A (rc 0x%X), 1 ms, sampleprof.txt every 20 s\n", rc);
+}
+extern "C" uint64_t lsw_tick_ns(void) { return armTicksToNs(armGetSystemTick()); }
+// CP thread (kernel_stubs.cpp LSWTCS_CPTHREAD): core 2 below the glthread worker (0x2C), so the driver work the render
+// thread waits on still comes first there; LSWTCS_CPTHREAD_PRIO overrides.
+// XMA decode worker (lsw_xma.cc): core 1 below the render thread (0x2C); LSWTCS_XMA_CORE / LSWTCS_XMA_PRIO override.
+extern "C" void lsw_xma_worker_setup(void) {
+    const char* c = getenv("LSWTCS_XMA_CORE"); const int core = c ? int(strtol(c, nullptr, 0)) : 1;
+    const char* p = getenv("LSWTCS_XMA_PRIO"); const int prio = p ? int(strtol(p, nullptr, 0)) : 0x2D;
+    const Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core);
+    const Result rp = svcSetThreadPriority(CUR_THREAD_HANDLE, prio);
+    printf("[NX] XMA worker pinned to core %d, priority 0x%X (rc 0x%X / 0x%X)\n", core, prio, rc, rp);
+}
+extern "C" void lsw_cp_thread_setup(void) {
+    // Default core 2, priority 0x2B: above the glthread worker (0x2C). The CP thread is on the game's critical path
+    // (the guest blocks on its fences); measured 2026-12-21 hub: 0x2D 50.7 fps -> 0x2B 52.3 fps. LSWTCS_CPTHREAD_CORE /
+    // LSWTCS_CPTHREAD_PRIO override.
+    const char* e = getenv("LSWTCS_CPTHREAD_PRIO");
+    const int prio = e ? int(strtol(e, nullptr, 0)) : 0x2B;
+    const char* c = getenv("LSWTCS_CPTHREAD_CORE");
+    const int core = c ? int(strtol(c, nullptr, 0)) : 2;
+    const Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core);
+    const Result rp = svcSetThreadPriority(CUR_THREAD_HANDLE, prio);
+    printf("[NX] CP thread pinned to core %d, priority 0x%X (rc 0x%X / 0x%X)\n", core, prio, rc, rp);
+}
+// Sampling profiler: 0.7-1.2 ms between samples, not a fixed 1 ms (a fixed period locks onto the kernel's timer tick
+// and over-samples the moments right after it, e.g. the scheduler hand-offs that timed waits trigger).
+extern "C" void lsw_profiler_sleep(void) {
+    static uint32_t x = 0x9E3779B9u;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    svcSleepThread(700000ll + (x & 0x7FFFF));
+}
 extern "C" uint64_t lsw_thread_token() { return threadGetCurHandle(); }
 extern "C" uint64_t lsw_thread_cpu_ns(uint64_t token) {
     uint64_t ticks = 0;
@@ -234,6 +408,7 @@ extern "C" void __libnx_exception_handler(ThreadExceptionDump* ctx) {
         fflush(o);
     }
     if (f) fclose(f);
+    lsw_usblink_flush_sd();   // the log ring (the last lines before the fault) onto the SD
     svcExitProcess();
 }
 
@@ -244,6 +419,7 @@ extern "C" [[noreturn]] void __wrap_exit(int code) {
     printf("[NX] exit(%d) called from +0x%llX\n", code,
            (unsigned long long)((u64)__builtin_return_address(0) - (u64)&__start__));
     fflush(stdout);
+    lsw_usblink_flush_sd();
     __real_exit(code);
 }
 extern "C" [[noreturn]] void __wrap_abort(void) {
@@ -269,6 +445,18 @@ static void log_backtrace(const char* tag) {
 extern "C" [[noreturn]] void __real___cxa_throw(void*, std::type_info*, void (*)(void*));
 extern "C" [[noreturn]] void __wrap___cxa_throw(void* obj, std::type_info* type, void (*dtor)(void*)) {
     printf("[NX] C++ throw of %s\n", type ? type->name() : "?");
+    if (type && *type == typeid(std::bad_alloc)) {
+        uint64_t arena, used, fr;
+        lsw_heap_stats(&arena, &used, &fr);
+        uint64_t pu, pt;
+        lsw_process_mem(&pu, &pt);
+        printf("[NXMEM] at bad_alloc: heap arena %llu MB, in use %llu MB, free in arena %llu MB, process %llu of %llu MB, "
+               "host threads created %u, rp heap %d\n",
+               (unsigned long long)(arena >> 20), (unsigned long long)(used >> 20), (unsigned long long)(fr >> 20),
+               (unsigned long long)(pu >> 20), (unsigned long long)(pt >> 20), lsw_threads_created(), lsw_rp_thread_heap_id());
+        fflush(stdout);
+        lsw_rpmalloc_report(2);   // full breakdown + top 40 call sites + rpmalloc's per-heap dump
+    }
     log_backtrace("throw");
     __real___cxa_throw(obj, type, dtor);
 }
@@ -335,13 +523,14 @@ extern "C" void lsw_switch_init() {
     remove("shot_now");
     remove("resdump_now");
     // stdout/stderr -> log file (printf is the runtime's main log; dbg_ram writes trace.log).
-    g_stdout_log = freopen(LSW_DATA_DIR "/stdout.log", "w", stdout);
+    g_stdout_log = lsw_usblink_stdout_tee(LSW_DATA_DIR "/stdout.log");   // usb_link.cpp: SD file + live USB mirror
     freopen(LSW_DATA_DIR "/stderr.log", "w", stderr);
     printf("[NX] LSWTCS Switch runtime\n");
     printf("[NX] TotalMemory %llu MB, UsedMemory %llu MB at start\n",
            (unsigned long long)(info_u64(InfoType_TotalMemorySize) >> 20),
            (unsigned long long)(info_u64(InfoType_UsedMemorySize) >> 20));
     load_env_file(LSW_DATA_DIR "/env.txt");
+    lsw_usblink_start();   // live log / stats / file transfer over the USB cable (LSWTCS_USBLINK=0 turns it off)
     runtime_selftest();
 }
 
@@ -403,5 +592,6 @@ int main(int, char**) {
     pthread_attr_destroy(&a);
     pthread_join(t, nullptr);
     if (g_stdout_log) fflush(g_stdout_log);
+    lsw_usblink_flush_sd();
     return 0;
 }

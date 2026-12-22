@@ -6,6 +6,7 @@
 !/README.md
 !/LICENSE
 !/HANDOFF_*.md
+!/PORTING_*.md
 !/backup.sh
 !/run.sh
 !/*.ps1

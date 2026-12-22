@@ -93,8 +93,11 @@ struct LswGpuFrame {
   // Constant block = [a: na bytes][b: nb bytes][zeros up to total, then to the next 256 bytes]. Reuses
   // the previous block of the same kind when identical (consecutive draws mostly share constants; every
   // draw copying its own ~20 KB made the arena ~3 MB/frame). dedup=false always appends.
-  uint32_t put_block(int kind, uint32_t total, const void* a, uint32_t na, const void* b, uint32_t nb, bool dedup) {
+  // known_same: the caller knows the block equals the previous one of this kind (no register of its range was written
+  // since, same shader): reuse it without the compare.
+  uint32_t put_block(int kind, uint32_t total, const void* a, uint32_t na, const void* b, uint32_t nb, bool dedup, bool known_same = false) {
     if (dedup && cb_last_off[kind] != ~0u && cb_last_total[kind] == total && cb_last_na[kind] == na && cb_last_nb[kind] == nb) {
+      if (known_same) return cb_last_off[kind];
       const uint8_t* p = arena.data() + cb_last_off[kind];
       if ((!na || std::memcmp(p, a, na) == 0) && (!nb || std::memcmp(p + na, b, nb) == 0)) return cb_last_off[kind];
     }
@@ -148,11 +151,17 @@ enum { GP_WALK, GP_RECORD, GP_PREPARE, GP_VCOPY, GP_REPLAY, GP_SHMHASH, GP_PRESE
        GP_RP_TEXSRC, GP_RP_SRV, GP_RP_SMP, GP_RP_RT, GP_RP_DRAW,
        GP_N_PAGEHASH, GP_N_EPOCH, GP_N_REHASH, GP_N_MIDCHANGE, GP_N_EPOCH_ISR,
        GP_N_MID_WALK, GP_N_MID_ISR, GP_N_MID_DRAIN,   // mid-frame page changes by epoch source (same order as src 0/1/2)
+       GP_N_PAGESKIP, GP_CPWAIT, GP_N_CPWAIT, GP_CPTURN, GP_N_IRQ, GP_N_IB, GP_IB_DWORDS, GP_N_IB_REPEAT, GP_N_CBSKIP,   // guest time blocked on the CP thread (fence/phase/ring hooks), and how often                                 // long-static pages not hashed this frame (LSWTCS_VHASH_PERIOD)
        GP_COUNT };   // GP_N_*: counts, not ns
 extern "C" uint64_t g_gpuprof[GP_COUNT];
+#ifdef __SWITCH__
+extern "C" uint64_t lsw_tick_ns(void);   // platform_switch.cpp: cntvct read, ~10 ns (steady_clock::now was ~4 % of the GPU-command thread)
+static inline uint64_t gp_now() { return lsw_tick_ns(); }
+#else
 static inline uint64_t gp_now() {
   return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
+#endif
 struct GpScope {   // adds the enclosing scope's duration to g_gpuprof[k]
   int k; uint64_t t0;
   explicit GpScope(int stage) : k(stage), t0(gp_now()) {}

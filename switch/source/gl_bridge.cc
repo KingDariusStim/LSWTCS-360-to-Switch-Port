@@ -115,16 +115,23 @@ uint64_t hash_ucode(const uint32_t* p, uint32_t n) {
 
 // Last shader per (ucode pointer, size, type) with a copy of its guest bytes: a draw reusing the shader
 // at the same address is checked with one memcmp instead of re-hashing (as the PC bridge).
-struct UcodeMemo { std::vector<uint32_t> be; SpirvShader* shader = nullptr; };
+// Direct-mapped and bounded (4096 slots): the game places shader ucode at ever-new guest addresses, so the
+// std::unordered_map keyed by address grew ~37 entries per frame (hash node + ucode copy each) to 2 M entries /
+// ~400 MB in an hour on hardware and ended the session in std::bad_alloc (2026-11-04, [RPM] call-site sampling,
+// HANDOFF_2026-11-04_nxmem.md). A slot collision only costs the one re-hash the memo would have saved.
+struct UcodeMemo { uint64_t key = 0; std::vector<uint32_t> be; SpirvShader* shader = nullptr; };
+constexpr unsigned kUcodeMemoBits = 12;
+static UcodeMemo g_ucode_memo[1u << kUcodeMemoBits];
 
 SpirvShader* get_shader(xenos::ShaderType type, const uint32_t* ucode_be, uint32_t dwords) {
   Bridge& b = bridge();
-  static std::unordered_map<uint64_t, UcodeMemo> memo_map;
   const uint64_t mkey = uint64_t(reinterpret_cast<uintptr_t>(ucode_be)) ^ (uint64_t(dwords) << 40) ^
                         (type == xenos::ShaderType::kPixel ? 0x8000000000000000ull : 0);
-  UcodeMemo& memo = memo_map[mkey];
-  if (memo.shader && memo.be.size() == dwords && std::memcmp(memo.be.data(), ucode_be, dwords * 4u) == 0)
+  UcodeMemo& memo = g_ucode_memo[(mkey * 0x9E3779B97F4A7C15ull) >> (64 - kUcodeMemoBits)];
+  if (memo.key == mkey && memo.shader && memo.be.size() == dwords &&
+      std::memcmp(memo.be.data(), ucode_be, dwords * 4u) == 0)
     return memo.shader;
+  memo.key = mkey;
   const uint64_t key = hash_ucode(ucode_be, dwords) ^ (type == xenos::ShaderType::kPixel ? 0x8000000000000000ull : 0);
   SpirvShader* raw;
   auto it = b.shaders.find(key);
@@ -352,6 +359,7 @@ extern "C" void lsw_gpu_tile_state(const uint32_t* regs_in, uint32_t ps_writes_d
   }
 }
 
+extern "C" uint32_t lsw_cb_skip_mask();   // kernel_stubs.cpp: constant blocks unchanged since the previous draw
 extern "C" int lsw_gpu_prepare(const uint32_t* regs_in, const uint32_t* vs_ucode_be, uint32_t vs_dwords,
                                const uint32_t* ps_ucode_be, uint32_t ps_dwords, uint32_t index_endian,
                                uint32_t rt_width, uint32_t rt_height, LswGpuDraw* out) {
@@ -573,9 +581,13 @@ extern "C" int lsw_gpu_prepare(const uint32_t* regs_in, const uint32_t* vs_ucode
 
   pm(PP_SYS);
   // ── Float / bool+loop / fetch constants ──
-  pack_floats(regs, vs->constant_register_map(), XE_GPU_REG_SHADER_CONSTANT_000_X, b.vs_float);
-  if (ps) pack_floats(regs, ps->constant_register_map(), XE_GPU_REG_SHADER_CONSTANT_256_X, b.ps_float);
-  else b.ps_float.assign(4, 0.0f);
+  // The packed block of the previous draw is still in b.vs_float / b.ps_float: when no constant of the range was
+  // written since and the shader is the same (kernel_stubs.cpp lsw_cb_skip_mask), it is the same block.
+  { const uint32_t skip = lsw_cb_skip_mask();
+    static const SpirvShader* last_vs_packed = nullptr; static const SpirvShader* last_ps_packed = nullptr;
+    if (!((skip & 1u) && vs == last_vs_packed && !b.vs_float.empty())) { pack_floats(regs, vs->constant_register_map(), XE_GPU_REG_SHADER_CONSTANT_000_X, b.vs_float); last_vs_packed = vs; }
+    if (ps) { if (!((skip & 2u) && ps == last_ps_packed && !b.ps_float.empty())) { pack_floats(regs, ps->constant_register_map(), XE_GPU_REG_SHADER_CONSTANT_256_X, b.ps_float); last_ps_packed = ps; } }
+    else { b.ps_float.assign(4, 0.0f); last_ps_packed = nullptr; } }
   out->vs_float = b.vs_float.data(); out->vs_float_count = uint32_t(b.vs_float.size() / 4);
   out->ps_float = b.ps_float.data(); out->ps_float_count = uint32_t(b.ps_float.size() / 4);
   // Bool / loop constants straight from the register file (the recorder copies them into the frame right away).

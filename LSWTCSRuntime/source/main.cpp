@@ -43,10 +43,14 @@ extern "C" uint32_t ppc_alloc_main_thread_pcr();
 // (0x82-0x84M), mapped, zeroed by the startup broad-scan). Larger allocs fall
 // through to the (working) guest path. Gated by LSWTCS_HEAPBYPASS so it can be
 // toggled for A/B testing.
+#include <chrono>
 #include <unordered_map>
 #include <vector>
 #include <algorithm>
 #include <mutex>
+#include <thread>
+#include <atomic>
+#include <string>
 // Pool placement: default high (0xE0M, definitely-free) but the game's pointer guards
 // (addr<0x94000000) reject high addrs for LARGER introspected blocks. LSWTCS_POOL_LOW=1
 // moves it to the top of the heap range (0x90-0x94M, left unused by the low-handing
@@ -229,9 +233,30 @@ static const uint32_t kObjAct[28] = {0x823E93C0, 0x82444AC0, 0x821CDD30, 0x82409
                                      0x8226C128, 0x821DC630, 0,          0x8247CE28, 0x823DA268, 0x82478628, 0x82268EF8};
 static PPCFunc* g_objq_orig[28];
 static PPCFunc* g_obja_orig[28];
+// The logged "object" is a handle {record pointer, class << 8}: the first printable string (>= 3 chars) in the first
+// 0x60 bytes of the record is taken as the gizmo's name (2026-10-20, Episode IV level 3 AT-ST build).
+static bool objlog_record_name(uint32_t rec, char* out, size_t n) {
+    uint8_t* base = g_base;
+    if (rec < 0x80000000u || rec >= 0x9FFFFF00u) return false;
+    for (uint32_t o = 0; o < 0x60; ++o) {
+        size_t k = 0;
+        while (k + 1 < n && k < 31) {
+            const uint8_t c = PPC_LOAD_U8(rec + o + uint32_t(k));
+            if (c < 32 || c > 126) break;
+            out[k++] = char(c);
+        }
+        if (k >= 3 && PPC_LOAD_U8(rec + o + uint32_t(k)) == 0) { out[k] = 0; return true; }
+        o += uint32_t(k);
+    }
+    return false;
+}
 static void objlog_name(uint32_t obj, char* out, size_t n) {   // a printable name at the object, else its first words
     uint8_t* base = g_base;
     if (obj < 0x80000000u || obj >= 0x9FFFFF00u) { snprintf(out, n, "-"); return; }
+    if (char rn[32]; objlog_record_name(PPC_LOAD_U32(obj), rn, sizeof rn)) {
+        snprintf(out, n, "'%s' [%08X %08X]", rn, PPC_LOAD_U32(obj), PPC_LOAD_U32(obj + 4));
+        return;
+    }
     size_t k = 0;
     for (; k + 1 < n && k < 31; ++k) {
         const uint8_t c = PPC_LOAD_U8(obj + uint32_t(k));
@@ -251,16 +276,22 @@ template <int I> static void objq_hook(PPCContext& ctx, uint8_t* base) {
     auto it = last.find(key);
     if (it != last.end() && it->second == ctx.r3.u32) return;
     last[key] = ctx.r3.u32;
-    char nm[40];
+    char nm[64];
     objlog_name(obj, nm, sizeof nm);
     printf("[OBJQ] swap %llu class %d obj %08X %s want %u flag %u -> %u%s lr=%08X\n", (unsigned long long)g_geom_swaps_pub, I, obj, nm,
            want, flag, ctx.r3.u32, it == last.end() ? "" : " (changed)", uint32_t(ctx.lr));
 }
 template <int I> static void obja_hook(PPCContext& ctx, uint8_t* base) {
     extern uint64_t g_geom_swaps_pub;
+    // Repeats (same object and argument as its previous activation) are not logged: one Episode IV object re-activated
+    // every few frames used up the old 2000-per-class cap, hiding the next level's activations.
     static uint64_t n = 0;
-    if (++n <= 2000) {
-        char nm[40];
+    static std::unordered_map<uint32_t, uint32_t> last_arg;
+    auto la = last_arg.find(ctx.r3.u32);
+    const bool repeat = la != last_arg.end() && la->second == ctx.r4.u32;
+    last_arg[ctx.r3.u32] = ctx.r4.u32;
+    if (!repeat && ++n <= 20000) {
+        char nm[64];
         objlog_name(ctx.r3.u32, nm, sizeof nm);
         printf("[OBJACT] swap %llu class %d obj %08X %s arg %u lr=%08X\n", (unsigned long long)g_geom_swaps_pub, I, ctx.r3.u32, nm,
                ctx.r4.u32, uint32_t(ctx.lr));
@@ -278,6 +309,108 @@ static void objlog_install() {
     if (e && e[0] == '0') return;
     objlog_install_all(std::make_integer_sequence<int, 28>{});
     printf("[OBJQ] logging state queries / activations of 28 object classes (LSWTCS_OBJLOG=0 turns it off)\n");
+}
+
+// DIAG: guest physical memory 0x80000000-0x9FFFFFFF (image, heaps, level data) -> guestmem_<swap>.bin in the working
+// directory (sdmc:/lswtcs on the Switch), as stored (big-endian). The Switch capture combo calls it from the input
+// poll, i.e. on a guest thread, so the game stands still while it writes (~512 MB) and the snapshot is consistent.
+// For reading the level's gizmo records / trigger network at the moment a level event fails to happen.
+// Guest physical memory (0x80000000, 512 MB) -> guestmem_<swap>.bin, for level-logic bugs (2026-10-20).
+// 2026-11-04: the original blocking fwrite loop ran on the guest main thread (under the GIL, so the whole game
+// stood still) and on the Switch stalled part-way three times (249/268/294 MB files, nothing logged, the console
+// looked frozen). Now: the snapshot is memcpy'd into a heap copy while the caller still holds the guest (a consistent
+// image, ~0.3 s), the game resumes, and a background thread writes the copy in 4 MB pieces with a progress line every
+// 64 MB (rate included, so a slow SD card shows as such). Without 512 MB of free heap it falls back to writing the
+// live memory directly, but gives up after a chunk that takes longer than 20 s instead of freezing the game.
+// The 512 MB copy is malloc'd AND freed on the writer thread: rpmalloc defers a free that comes from another thread
+// until the owning thread's heap next adopts its deferred spans, so a copy allocated on the guest thread and freed by
+// the writer stayed mapped indefinitely (Eden 2026-11-04: huge +520 MB after the dump, never released).
+static std::thread* g_guest_dump_thread = nullptr;
+static std::atomic<int> g_guest_dump_state{0};   // 0 idle, 1 copying, 2 copied (writing), 3 no heap, 4 finished
+static void guest_dump_write_loop(const char* path, const uint8_t* src, bool live, FILE* f) {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto ms = [&] { return (unsigned long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(); };
+    // Live mode reads the guest window itself. On the Switch that is svcControlCodeMemory(MapOwner) memory, which the
+    // kernel refuses as an IPC buffer (fsFileWrite -> 0xD401), so libnx silently retries through fsdev_write_safe, a
+    // few KB per request: 0.8 MB/s on the console (2026-11-05: three dumps gave up at 72 MB after 92 s each; the
+    // Oct 20 build's 249/268/294 MB stalls were the same crawl) against 18 MB/s for a heap buffer. Stage every chunk
+    // through the heap instead (same thread mallocs and frees it: rpmalloc, see above).
+    uint8_t* stage = live ? static_cast<uint8_t*>(malloc(0x400000)) : nullptr;
+    if (live && !stage) { printf("[GUESTDUMP] no heap for a 4 MB staging buffer either, writing the window directly (slow)\n"); fflush(stdout); }
+    size_t done = 0;
+    for (uint64_t off = 0; off < 0x20000000ull; off += 0x400000ull) {
+        const auto c0 = std::chrono::steady_clock::now();
+        const uint8_t* chunk = src + off;
+        if (stage) { memcpy(stage, chunk, 0x400000); chunk = stage; }
+        const size_t w = fwrite(chunk, 1, 0x400000, f);
+        done += w;
+        const auto chunk_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - c0).count();
+        if (w != 0x400000) { printf("[GUESTDUMP] short write at %llu MB (%zu bytes)\n", (unsigned long long)(off >> 20), w); fflush(stdout); break; }
+        if (live && (chunk_ms > 20000 || ms() > 90000)) {   // live-memory mode blocks the game: do not hold it hostage
+            printf("[GUESTDUMP] chunk at %llu MB took %lld ms (%llu ms total), giving up\n", (unsigned long long)(off >> 20), (long long)chunk_ms, ms()); fflush(stdout); break;
+        }
+        if (((off + 0x400000ull) & 0x3FFFFFFull) == 0) {
+            const unsigned long long t = ms();
+            printf("[GUESTDUMP] %s: %llu MB, %llu ms (%.1f MB/s)\n", path, (unsigned long long)(done >> 20), t,
+                   t ? double(done >> 20) * 1000.0 / double(t) : 0.0);
+            fflush(stdout);
+        }
+    }
+    fclose(f);
+    free(stage);
+    printf("[GUESTDUMP] %s: done, %zu MB in %llu ms\n", path, done >> 20, ms());
+    fflush(stdout);
+}
+static void guest_dump_thread_main(std::string path, const uint8_t* src) {
+    void* copy = malloc(0x20000000ull);
+    if (!copy) { g_guest_dump_state = 3; return; }
+    const auto t0 = std::chrono::steady_clock::now();
+    memcpy(copy, src, 0x20000000ull);   // the guest thread is waiting in lsw_guest_dump(): a consistent image
+    printf("[GUESTDUMP] %s: snapshot copied in %llu ms, writing in the background\n", path.c_str(),
+           (unsigned long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+    fflush(stdout);
+    g_guest_dump_state = 2;
+    if (FILE* f = fopen(path.c_str(), "wb")) guest_dump_write_loop(path.c_str(), (const uint8_t*)copy, false, f);
+    else { printf("[GUESTDUMP] cannot open %s\n", path.c_str()); fflush(stdout); }
+    free(copy);
+    g_guest_dump_state = 4;
+}
+extern "C" void lsw_guest_dump() {
+    extern uint64_t g_geom_swaps_pub;
+    if (!g_base) return;
+    const int st = g_guest_dump_state.load();
+    if (st == 1 || st == 2) { printf("[GUESTDUMP] previous dump still writing, skipped\n"); fflush(stdout); return; }
+    if (g_guest_dump_thread) { g_guest_dump_thread->join(); delete g_guest_dump_thread; g_guest_dump_thread = nullptr; }
+    char path[64];
+    snprintf(path, sizeof path, "guestmem_%llu.bin", (unsigned long long)g_geom_swaps_pub);
+    const uint8_t* src = g_base + 0x80000000ull;
+    g_guest_dump_state = 1;
+    g_guest_dump_thread = new std::thread(guest_dump_thread_main, std::string(path), src);
+    const auto t0 = std::chrono::steady_clock::now();
+    while (g_guest_dump_state.load() == 1) {   // hold the guest until the copy is taken (~0.3 s)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(10)) break;
+    }
+    if (g_guest_dump_state.load() == 3) {
+        printf("[GUESTDUMP] no heap for a 512 MB snapshot, writing %s from live memory (game paused)\n", path);
+        fflush(stdout);
+        if (FILE* f = fopen(path, "wb")) guest_dump_write_loop(path, src, true, f);
+        else { printf("[GUESTDUMP] cannot open %s\n", path); fflush(stdout); }
+        g_guest_dump_state = 4;
+    }
+}
+
+// One capture = screenshot + per-draw log (shot_now) + every render target as PNG (resdump_now) + the frame-time ring
+// + (LSWTCS_CAPMEM, default on; =0 disables) the guest memory. Triggered by the Switch combo (win32_switch.cpp) or the
+// "capture" token of the press_now script (kernel_stubs.cpp), so it can be exercised in Eden / on the PC.
+extern "C" void lsw_ft_ring_dump();
+extern "C" void lsw_capture_request(const char* why) {
+    for (const char* n : {"shot_now", "resdump_now"}) if (FILE* t = fopen(n, "wb")) fclose(t);
+    printf("[CAPCOMBO] capture requested (%s)\n", why);
+    fflush(stdout);
+    lsw_ft_ring_dump();
+    static const bool mem_on = [] { const char* e = getenv("LSWTCS_CAPMEM"); return !(e && e[0] == '0'); }();
+    if (mem_on) lsw_guest_dump();
 }
 
 // DIAG (LSWTCS_FNLOG, off by default): logs calls to the guest functions in FNLOG_LIST below as [FNLOG] lines (r3-r7
@@ -972,12 +1105,29 @@ extern "C" void lswtcs_logassert(uint32_t key, uint32_t count, uint32_t table) {
 }
 extern "C" int lswtcs_skip4801() {
     static int v = -1;
-    if (v < 0) { const char* e = getenv("LSWTCS_SKIP4801"); v = (e && e[0] == '0') ? 0 : 1; }
+    if (v < 0) { const char* e = getenv("LSWTCS_SKIP4801"); v = (e && e[0] == '1') ? 1 : 0; }   // 2026-10-16: off by default (compiler matches Xenia without it)
     return v;
+}
+// Source of the shader being compiled (set by sub_824A5D00 before each parser call), saved next to the
+// logs when a compile aborts so the failing shader can be replayed on PC.
+static uint32_t g_shc_src = 0, g_shc_len = 0;
+extern "C" void lswtcs_shc_source(uint32_t src, uint32_t len) { g_shc_src = src; g_shc_len = len; }
+static void lswtcs_save_abort_source(uint32_t code, uint32_t caller) {
+    static int n = 0;
+    if (!g_base || !g_shc_src || g_shc_src < 0x82000000u || g_shc_src >= 0xF0000000u || !g_shc_len || n >= 16) return;
+    uint32_t len = g_shc_len > 0x40000u ? 0x40000u : g_shc_len;
+    char path[256]; snprintf(path, sizeof(path), LSW_DATA_DIR "/shader_abort_%d.hlsl", n++);
+    FILE* f = fopen(path, "wb");
+    if (!f) return;
+    fprintf(f, "// LSWTCS compile abort: assert code=%u caller=0x%08X src=0x%08X len=%u\n", code, caller, g_shc_src, g_shc_len);
+    fwrite((const void*)(g_base + ppc_fold(g_shc_src)), 1, len, f);
+    fclose(f);
+    printf("[COMPILE-ABORT] source saved to %s\n", path);
 }
 extern "C" void lswtcs_compile_abort(uint32_t code, uint32_t caller) {
     if (g_compile_active) {
         g_compile_active = 0;
+        lswtcs_save_abort_source(code, caller);
         dbg_ram("[COMPILE] assert code=%u caller=0x%08X -> abort compile via longjmp\n", code, caller);
         printf("[COMPILE-ABORT] assert code=%u caller=0x%08X\n", code, caller); fflush(stdout);
         longjmp(g_compile_jmp, 1);
@@ -1142,6 +1292,24 @@ extern "C" void lswtcs_bubble_init() {
            g_bub_rd?"R":"", g_bub_wr?"W":"", g_bub_vfilter?"+phantom":"",
            g_bub_rd?"NOACCESS":"READONLY", g_bub_max);
     fflush(stdout);
+}
+
+// Button prompts (LSWTCS_FACEGLYPHS; default on for the Switch build, off on PC): the Switch pad maps face buttons by
+// position (Switch B = 360 A, A = B, Y = X, X = Y; win32_switch.cpp), so the [[a]]/[[b]]/[[x]]/[[y]] text glyphs swap
+// A<->B and X<->Y to show the Switch button to press (ppc_recomp.413.cpp sub_824E5478, LSW_FACEGLYPHS).
+extern "C" void lswtcs_text_patch_image();   // kernel_stubs.cpp
+
+extern "C" int lswtcs_face_glyph_swap() {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("LSWTCS_FACEGLYPHS");
+#ifdef __SWITCH__
+        v = (e && e[0] == '0') ? 0 : 1;
+#else
+        v = (e && e[0] == '1') ? 1 : 0;
+#endif
+    }
+    return v;
 }
 
 #ifdef __SWITCH__
@@ -1488,6 +1656,7 @@ int main() {
     // Redirect to no-op so font-slot init is skipped (graphics unimplemented anyway).
     PPC_LOOKUP_FUNC(g_base, 0x823143D0) = ppc_noop_stub;
     printf("[PATCH] sub_823143D0 redirected to no-op\n");
+    lswtcs_text_patch_image();   // Xbox -> NS-Box in the executable's system messages (kernel_stubs.cpp, LSWTCS_TEXTPATCH)
 
     camcmd_log_install();
     objlog_install();

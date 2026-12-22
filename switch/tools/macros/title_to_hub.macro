@@ -1,0 +1,28 @@
+# Title screen -> main hub (Cantina), recorded with the user watching the screen on 2026-12-20 (usblink.py macro).
+# Switch button names; the shim maps face buttons by position (Switch B = the 360 pad's A = confirm).
+# Waits are generous: menu fades in this game take ~1 s. Verified from a cold boot on 2026-12-20 (screenshots over the
+# link): after the hub loads, a first-boot "Autosave will now use Game 1" prompt needs one more confirm.
+# The frontend string table loads shortly before the title screen; wait for it instead of guessing the boot time.
+waitlog 180000 CSV entry renamed
+wait 8000
+mark title: press start
+press PLUS 150
+wait 3000
+mark main menu
+press DOWN 150
+wait 1500
+press B 150
+wait 2000
+press B 150
+wait 2000
+press UP 150
+wait 1500
+press B 150
+wait 2000
+press B 150
+mark hub loading (~9 s minimum by design, longer on a cold shader cache)
+wait 20000
+mark autosave prompt: confirm
+press B 150
+wait 3000
+mark hub (Cantina, spawn point)

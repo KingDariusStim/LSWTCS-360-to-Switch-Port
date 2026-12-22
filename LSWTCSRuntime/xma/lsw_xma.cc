@@ -36,7 +36,13 @@ HANDLE g_work_event = nullptr;
 std::atomic<uint64_t> g_fn[8];   // DIAG call counters (lswtcs_fncount)
 std::atomic<uint64_t> g_kicks{0}, g_works{0}, g_locks{0}, g_clears{0}, g_other{0};
 
+// The worker's core / priority (Switch: platform_switch.cpp pins it off core 0, where the guest audio thread runs).
+extern "C" __attribute__((weak)) void lsw_xma_worker_setup() {}
+// LSWTCS_XMA_SYNC=1: decode on the kicking guest thread as before (2026-12-21: the decode was ~2 ms of core 0 per
+// frame under the guest audio thread's turn; default = the worker thread decodes, woken by the kick).
+bool xma_sync() { static const bool on = [] { const char* e = getenv("LSWTCS_XMA_SYNC"); return e && e[0] == '1'; }(); return on; }
 void worker_main() {
+    lsw_xma_worker_setup();
     for (;;) {
         bool did = false;
         for (uint32_t i = 0; i < kContextCount; ++i)
@@ -111,7 +117,7 @@ extern "C" void lswtcs_xma_mmio_store(uint8_t* base, uint32_t addr, uint32_t val
             uint32_t id = id0 + std::countr_zero(v); v &= v - 1;
             if (id < kContextCount && g_ctx[id]) {
                 g_ctx[id]->Enable();
-                if (g_ctx[id]->Work()) ++g_works;
+                if (xma_sync() && g_ctx[id]->Work()) ++g_works;
                 ++g_kicks;
             }
         }

@@ -290,6 +290,7 @@ struct Resolved {
     HostTex t; uint32_t tfmt = 0; uint64_t frame = 0; uint64_t probe = 0; uint32_t probe_bytes = 0;
     bool composite = false; uint32_t vy0 = 0xFFFFFFFFu, vy1 = 0;
     bool swap = false;   // last resolve into it had copy_dest_swap (red/blue exchanged in guest memory)
+    std::vector<uint32_t> pieces;   // sub-address resolves written into this target (resolved_parent): a use of the target is a use of each
 };
 std::unordered_map<uint32_t, Resolved> g_resolved;
 
@@ -365,12 +366,44 @@ Resolved* resolved_get(uint32_t dest, uint32_t w, uint32_t h, uint32_t fmt, uint
 }
 float unorm(uint32_t v, uint32_t bits) { return float(v & ((1u << bits) - 1)) / float((1u << bits) - 1); }
 
+// A resolve whose destination lies inside an existing target's rows (predicated tiling: the three tiles of one
+// 1280x704 buffer are resolved to base, base + 288 rows and base + 576 rows) is written straight into that target at
+// its row offset (LSWTCS_GLSUBRESOLVE, default on). Before 2026-12-21 every sub-address got a target of its own and
+// texture_source stitched them into a composite: three more full-width blits per buffer per frame (hub: 3 buffers,
+// 9 blits, 2.1 ms of GPU every frame, the GPU being bandwidth-bound there).
+uint32_t tfmt_bpp(uint32_t tfmt);
+bool subresolve_on() { static const bool on = [] { const char* e = getenv("LSWTCS_GLSUBRESOLVE"); return !(e && e[0] == '0'); }(); return on; }
+Resolved* resolved_parent(uint32_t dest, uint32_t fmt, uint32_t tfmt, uint32_t rows_needed, uint32_t& yoff, uint32_t& parent_base) {
+    if (!subresolve_on()) return nullptr;
+    const uint32_t bpp = tfmt_bpp(tfmt);
+    for (auto& kv : g_resolved) {
+        Resolved& p = kv.second;
+        if (kv.first >= dest || !p.t.tex || p.composite || p.t.fmt != fmt) continue;
+        const uint64_t row_bytes = uint64_t(p.t.w) * bpp;
+        const uint64_t off = uint64_t(dest) - kv.first;
+        if (!row_bytes || off % row_bytes) continue;
+        const uint64_t rows = off / row_bytes;
+        if (rows >= p.t.h || rows + rows_needed > p.t.h) continue;
+        yoff = uint32_t(rows); parent_base = kv.first;
+        return &p;
+    }
+    return nullptr;
+}
 // One recorded resolve: copy the source rectangle into the destination texture, then the clears.
 uint32_t g_resolves_done = 0;
 void do_resolve(const LswGpuDrawRec& r, bool copy = true, bool clears = true) {
     uint32_t sx, sy; msaa_scale(r.surf_info, sx, sy);
     const bool depth_src = r.rs_src >= 4;
     const int32_t x0 = r.rs_rect[0], y0 = r.rs_rect[1], x1 = r.rs_rect[2], y1 = r.rs_rect[3];
+    if (!copy && clears) {   // DIAG: a piece of a parent target skipped as dead would leave the parent's rows stale
+        static uint64_t n = 0;
+        auto fi = g_dest_first.find(r.rs_dest); auto ui = g_dest_used.find(r.rs_dest); auto li = g_dest_last_resolve.find(r.rs_dest);
+        if ((++n % 600) == 1) printf("[GLRT] dead resolve %08X: first %llu used %lld last %lld now %llu\n", r.rs_dest, (unsigned long long)(fi != g_dest_first.end() ? fi->second : 0),
+                                     ui != g_dest_used.end() ? (long long)ui->second : -1ll, li != g_dest_last_resolve.end() ? (long long)li->second : -1ll, (unsigned long long)g_replays);
+    }
+    if (g_gpuprof_frame)   // DIAG ([GLGPU] sampled replay): every do_resolve call
+        printf("[GLGPU]   resolve -> %08X copy=%d clears=%d cmd=%u rect %d,%d..%d,%d src=%u dest %ux%u at %d,%d\n", r.rs_dest, copy ? 1 : 0, clears ? 1 : 0,
+               r.rs_copy_cmd, x0, y0, x1, y1, r.rs_src, r.rs_dest_pitch, r.rs_dest_height, r.rs_dest_x, r.rs_dest_y);
     if (copy && r.rs_copy_cmd <= 1 && x1 > x0 && y1 > y0 && r.rs_dest) {
         g_dest_first.emplace(r.rs_dest, g_replays);
         Rt* src = depth_src ? rt_depth(r.surf_info, r.depth_info) : rt_color(r.surf_info, r.color_info);
@@ -380,7 +413,16 @@ void do_resolve(const LswGpuDrawRec& r, bool copy = true, bool clears = true) {
             uint32_t dh = std::max<uint32_t>(r.rs_dest_height, uint32_t(r.rs_dest_y + h));
             dw = std::min<uint32_t>(dw, 8192); dh = std::min<uint32_t>(dh, 8192);
             const uint32_t dfmt = resolve_format(depth_src, r.rs_dest_fmt, src->t.fmt);
-            if (Resolved* dst = resolved_get(r.rs_dest, dw, dh, dfmt, depth_src ? 22u : r.rs_dest_fmt)) {
+            const uint32_t tfmt = depth_src ? 22u : r.rs_dest_fmt;
+            uint32_t yoff = 0, parent_base = r.rs_dest;
+            Resolved* dst = resolved_parent(r.rs_dest, dfmt, tfmt, uint32_t(r.rs_dest_y + h), yoff, parent_base);
+            if (dst) {   // the parent is what texture_source samples: a use of it is a use of this piece (dead-work rule)
+                if (std::find(dst->pieces.begin(), dst->pieces.end(), r.rs_dest) == dst->pieces.end()) dst->pieces.push_back(r.rs_dest);
+                auto u = g_dest_used.find(parent_base);
+                if (u != g_dest_used.end()) { const uint64_t when = u->second; g_dest_used[r.rs_dest] = when; }
+            } else dst = resolved_get(r.rs_dest, dw, dh, dfmt, tfmt);
+            const int32_t dy = int32_t(r.rs_dest_y + yoff);
+            if (dst) {
                 int32_t mode = 0;
                 if (sx > 1 || sy > 1) {
                     const uint32_t ss = r.rs_sample;
@@ -391,13 +433,16 @@ void do_resolve(const LswGpuDrawRec& r, bool copy = true, bool clears = true) {
                 // Copied unswapped: the host texture keeps the render target's channel order, and copy_dest_swap is
                 // applied where the copy is sampled (resolved_swizzle), as the guest's fetch swizzle undoes it there.
                 // Swapping here turned the HUD (presented straight from the resolved front buffer) blue (2026-10-11).
-                blit(src->t, dst->t, r.rs_dest_x, r.rs_dest_y, w, h, x0 - r.rs_dest_x, y0 - r.rs_dest_y, mode, int32_t(sx), int32_t(sy));
+                if (g_gpuprof_frame)   // DIAG ([GLGPU] sampled replay): every resolve copy
+                    printf("[GLGPU]   resolve -> %08X (%ux%u fmt %u) at %d,%d  %dx%d from %s RT fmt %u, mode %d%s %08X\n", r.rs_dest, dst->t.w, dst->t.h, dfmt,
+                           r.rs_dest_x, dy, w, h, depth_src ? "depth" : "color", src->t.fmt, mode, yoff ? " into parent" : "", parent_base);
+                blit(src->t, dst->t, r.rs_dest_x, dy, w, h, x0 - r.rs_dest_x, y0 - dy, mode, int32_t(sx), int32_t(sy));
                 dst->swap = r.rs_dest_swap != 0;
                 dst->frame = ++g_resolve_seq;
-                dst->vy0 = std::min<uint32_t>(dst->vy0, uint32_t(r.rs_dest_y));
-                dst->vy1 = std::max<uint32_t>(dst->vy1, uint32_t(r.rs_dest_y + h));
-                dst->probe_bytes = std::max<uint32_t>(64u, std::min<uint32_t>(dw * dh * 4u, 0x1000000u));
-                dst->probe = guest_probe(r.rs_dest, dst->probe_bytes);
+                dst->vy0 = std::min<uint32_t>(dst->vy0, uint32_t(dy));
+                dst->vy1 = std::max<uint32_t>(dst->vy1, uint32_t(dy + h));
+                dst->probe_bytes = std::max<uint32_t>(64u, std::min<uint32_t>(dst->t.w * dst->t.h * 4u, 0x1000000u));
+                dst->probe = guest_probe(parent_base, dst->probe_bytes);
                 ++g_resolves_done;
             }
         }
@@ -455,6 +500,7 @@ const HostTex* resolved_view(uint32_t base, Resolved& src, uint32_t w, uint32_t 
     }
     if (v.src_frame != src.frame || (src.composite && v.made_frame != g_replays)) {
         v.made_frame = g_replays; v.src_frame = src.frame;
+        if (g_gpuprof_frame) printf("[GLGPU]   texsrc view %08X: %ux%u copy of the %ux%u resolve target\n", base, w, h, src.t.w, src.t.h);
         blit(src.t, v.t, 0, 0, int(std::min(w, src.t.w)), int(std::min(h, src.t.h)), 0, 0, 0, 1, 1);
     }
     return &v.t;
@@ -463,7 +509,7 @@ std::unordered_map<uint32_t, Resolved> g_composed;
 // *swap (optional): the source's resolve had copy_dest_swap (for a stitched source: its first piece).
 bool texture_source(uint32_t base, uint32_t tfmt, uint32_t w, uint32_t h, const HostTex*& out, bool* swap = nullptr) {
     auto ex = g_resolved.find(base);
-    if (ex != g_resolved.end()) note_dest_used(base);
+    if (ex != g_resolved.end()) { note_dest_used(base); for (uint32_t pc : ex->second.pieces) note_dest_used(pc); }
     if (ex != g_resolved.end() && (!ex->second.t.tex || ex->second.composite)) ex = g_resolved.end();
     if (ex != g_resolved.end() && ex->second.probe_bytes && guest_probe(base, ex->second.probe_bytes) != ex->second.probe) {
         forget_fbos_of(ex->second.t.tex);   // stale: the CPU reused the memory
@@ -501,6 +547,8 @@ bool texture_source(uint32_t base, uint32_t tfmt, uint32_t w, uint32_t h, const 
         clear_color_tex(c.t, z, nullptr);
         c.frame = ~0ull;
     }
+    if (g_gpuprof_frame) printf("[GLGPU]   texsrc composite %08X: seq %llu -> %llu (%zu sub targets, base %s)\n", base, (unsigned long long)c.frame,
+                                (unsigned long long)seq, subs.size(), ex != g_resolved.end() ? "yes" : "no");
     if (c.frame != seq) {
         c.frame = seq;
         // Blit in resolve order, newest last: on the 360 all of these share one piece of memory, so whichever resolve
@@ -523,6 +571,7 @@ bool texture_source(uint32_t base, uint32_t tfmt, uint32_t w, uint32_t h, const 
             uint32_t y0 = s.vy0 == 0xFFFFFFFFu ? 0 : s.vy0, y1 = s.vy1 ? s.vy1 : s.t.h;
             y1 = std::min<uint32_t>(y1, std::min<uint32_t>(s.t.h, c.t.h - yoff));
             if (y1 <= y0) continue;
+            if (g_gpuprof_frame) printf("[GLGPU]   texsrc composite %08X (%ux%u): piece at rows %u..%u from a %ux%u target\n", base, c.t.w, c.t.h, yoff + y0, yoff + y1, s.t.w, s.t.h);
             blit(s.t, c.t, 0, int(yoff + y0), int(std::min(s.t.w, c.t.w)), int(y1 - y0), 0, -int(yoff), 0, 1, 1);
         }
     }

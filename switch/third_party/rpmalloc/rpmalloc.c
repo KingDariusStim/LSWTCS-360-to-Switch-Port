@@ -844,9 +844,26 @@ rpmalloc_set_main_thread(void) {
 	_rpmalloc_main_thread_id = get_thread_id();
 }
 
+#if defined(LSW_RP_HORIZON)
+extern void svcSleepThread(int64_t nano);   /* libnx; declared here so rpmalloc.c needs no Horizon header */
+unsigned long lsw_rp_spin_sleeps = 0;       /* lock waits that had to sleep (read by [NXMEM] / [HANG]) */
+#endif
+
 static void
 _rpmalloc_spin(void) {
-#if defined(_MSC_VER)
+#if defined(LSW_RP_HORIZON)
+	/* Horizon never preempts a running thread for a lower-priority one on the same core, so a lock holder at a
+	 * lower priority that was preempted inside its critical section (compile worker 1: core 0 at 0x3B under the
+	 * guest threads; worker 0: core 2 at 0x2D under Mesa's glthread worker) never runs again while a waiter above
+	 * it spins. Every allocating thread then spins in turn and the process freezes with nothing in the log and
+	 * HOME still working (Cantina / frontend freezes, 2026-12-20). Spin a few times, then give the core away:
+	 * YieldType_ToAnyThread lets a lower-priority thread run; a real sleep covers whatever that does not. */
+	static __thread unsigned spins;
+	++spins;
+	if ((spins & 7) != 0) { __asm__ volatile("yield" ::: "memory"); return; }
+	++lsw_rp_spin_sleeps;
+	svcSleepThread((spins & 63) ? -2 /* YieldType_ToAnyThread */ : 20000 /* 20 us */);
+#elif defined(_MSC_VER)
 #if defined(_M_ARM64)
 	__yield();
 #else

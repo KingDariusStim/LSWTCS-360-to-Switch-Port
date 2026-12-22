@@ -20,6 +20,8 @@
 #include <sys/time.h>
 #include <unistd.h>
 extern "C" void lsw_ft_ring_dump();   // kernel_stubs.cpp: game frame times of the last 120 swaps ([FTRING])
+extern "C" void lsw_guest_dump();     // main.cpp: guest RAM -> guestmem_<swap>.bin ([GUESTDUMP])
+extern "C" void lsw_capture_request(const char* why);   // main.cpp: one capture (shot + RT dump + ft ring + guest RAM)
 
 namespace {
 
@@ -467,12 +469,26 @@ DWORD timeEndPeriod(DWORD) { return 0; }
 DWORD GetCurrentThreadId(void) { return tid(); }
 DWORD GetCurrentProcessId(void) { return 1; }
 HANDLE GetCurrentThread(void) { return (HANDLE)(intptr_t)-2; }
-HANDLE OpenThread(DWORD, BOOL, DWORD) { t_last_error = ERROR_NOT_SUPPORTED; return nullptr; }
-DWORD SuspendThread(HANDLE) { return (DWORD)-1; }
-DWORD ResumeThread(HANDLE) { return (DWORD)-1; }
+// Sampling profiler (kernel_stubs.cpp sampleprof_loop, LSWTCS_SAMPLEPROF=1): a thread opens a handle to ITSELF at
+// registration; the sampler pauses it (svcSetThreadActivity waits until it is off its core), reads its registers
+// with svcGetThreadContext3 and resumes it. Handles are the kernel thread handles (never 0).
+HANDLE OpenThread(DWORD, BOOL, DWORD id) {
+    if (id != tid()) { t_last_error = ERROR_NOT_SUPPORTED; return nullptr; }
+    return (HANDLE)(uintptr_t)threadGetCurHandle();
+}
+DWORD SuspendThread(HANDLE h) { return R_SUCCEEDED(svcSetThreadActivity((Handle)(uintptr_t)h, ThreadActivity_Paused)) ? 0 : (DWORD)-1; }
+DWORD ResumeThread(HANDLE h) { return R_SUCCEEDED(svcSetThreadActivity((Handle)(uintptr_t)h, ThreadActivity_Runnable)) ? 1 : (DWORD)-1; }
 BOOL SetThreadPriority(HANDLE, int) { return TRUE; }
 uintptr_t SetThreadAffinityMask(HANDLE, uintptr_t) { return 1; }
-BOOL GetThreadContext(HANDLE, CONTEXT*) { return FALSE; }
+static uint64_t g_last_ctx_lr = 0;
+extern "C" uint64_t lsw_sample_lr() { return g_last_ctx_lr; }   // sampler: caller of the last sampled pc
+BOOL GetThreadContext(HANDLE h, CONTEXT* c) {
+    ThreadContext ctx;
+    if (R_FAILED(svcGetThreadContext3(&ctx, (Handle)(uintptr_t)h))) return FALSE;
+    c->Rip = ctx.pc.x; c->Rsp = ctx.sp; c->Rbp = ctx.fp;
+    g_last_ctx_lr = ctx.lr;
+    return TRUE;
+}
 BOOL SetThreadContext(HANDLE, const CONTEXT*) { return FALSE; }
 USHORT RtlCaptureStackBackTrace(ULONG, ULONG, void**, ULONG* hash) { if (hash) *hash = 0; return 0; }
 
@@ -482,6 +498,15 @@ USHORT RtlCaptureStackBackTrace(ULONG, ULONG, void**, ULONG* hash) { if (hash) *
 namespace {
 PadState g_pad;
 std::once_flag g_pad_once;
+// Injected input (usb_link.cpp `pad`, 2026-12-20): buttons OR'd onto the real pad and, when set, sticks replacing the
+// real ones, until the deadline. Scripted runs for FPS statistics (switch/tools/usblink.py macro / bench). Switch
+// button bits and Switch stick axes (y up), so the mappings below (face buttons by position, right-stick pitch
+// inverted) apply to injected input exactly as to the real pad.
+struct PadInject {
+    std::atomic<uint64_t> until_ns{0}, buttons{0};
+    std::atomic<int32_t> lx{0}, ly{0}, rx{0}, ry{0};
+    std::atomic<bool> sticks{false};
+} g_inject;
 DWORD WINAPI nx_xinput_get_state(DWORD slot, void* out) {
     if (slot != 0) return 1167;   // ERROR_DEVICE_NOT_CONNECTED
     std::call_once(g_pad_once, [] {
@@ -490,7 +515,9 @@ DWORD WINAPI nx_xinput_get_state(DWORD slot, void* out) {
     });
     padUpdate(&g_pad);
     struct { DWORD packet; WORD buttons; BYTE lt, rt; SHORT lx, ly, rx, ry; } st{};
-    const u64 b = padGetButtons(&g_pad);
+    u64 b = padGetButtons(&g_pad);
+    const bool inj = armTicksToNs(armGetSystemTick()) < g_inject.until_ns.load(std::memory_order_relaxed);
+    if (inj) b |= g_inject.buttons.load(std::memory_order_relaxed);
     static const struct { u64 nx; WORD xi; } kMap[] = {
         {HidNpadButton_Up, 0x0001}, {HidNpadButton_Down, 0x0002}, {HidNpadButton_Left, 0x0004},
         {HidNpadButton_Right, 0x0008}, {HidNpadButton_Plus, 0x0010}, {HidNpadButton_Minus, 0x0020},
@@ -511,20 +538,31 @@ DWORD WINAPI nx_xinput_get_state(DWORD slot, void* out) {
         const u64 now_ns = armTicksToNs(armGetSystemTick());
         if (combo_on && (b & want) == want && now_ns - last_ns > 3000000000ull) {
             last_ns = now_ns;
-            for (const char* n : {"shot_now", "resdump_now"}) if (FILE* t = fopen(n, "wb")) fclose(t);
-            printf("[CAPCOMBO] capture requested (ZL+ZR+R-stick)\n");
-            fflush(stdout);
-            lsw_ft_ring_dump();
+            // main.cpp: shot_now + resdump_now + frame-time ring + guest memory snapshot (LSWTCS_CAPMEM, default on;
+            // snapshot copied, written in the background since 2026-11-04 — the old blocking write froze the console).
+            lsw_capture_request("ZL+ZR+R-stick");
         }
     }
     st.lt = (b & HidNpadButton_ZL) ? 255 : 0;
     st.rt = (b & HidNpadButton_ZR) ? 255 : 0;
-    const HidAnalogStickState l = padGetStickPos(&g_pad, 0), r = padGetStickPos(&g_pad, 1);
+    HidAnalogStickState l = padGetStickPos(&g_pad, 0), r = padGetStickPos(&g_pad, 1);
+    if (inj && g_inject.sticks.load(std::memory_order_relaxed)) {
+        l.x = g_inject.lx.load(std::memory_order_relaxed); l.y = g_inject.ly.load(std::memory_order_relaxed);
+        r.x = g_inject.rx.load(std::memory_order_relaxed); r.y = g_inject.ry.load(std::memory_order_relaxed);
+    }
     // Right stick pitch inverted (user's choice 2026-10-11). Clamped so -(-32768) cannot overflow.
     st.lx = SHORT(l.x); st.ly = SHORT(l.y); st.rx = SHORT(r.x); st.ry = SHORT(-(r.y < -32767 ? -32767 : int32_t(r.y)));
     memcpy(out, &st, sizeof st);
     return ERROR_SUCCESS;
 }
+}
+// usb_link.cpp `pad`: hold `buttons` (HidNpadButton bits) and, if `sticks`, these stick positions for `ms` (0 = clear).
+extern "C" void lsw_pad_inject(uint64_t buttons, int lx, int ly, int rx, int ry, int sticks, uint64_t ms) {
+    g_inject.buttons.store(buttons, std::memory_order_relaxed);
+    g_inject.lx.store(lx, std::memory_order_relaxed); g_inject.ly.store(ly, std::memory_order_relaxed);
+    g_inject.rx.store(rx, std::memory_order_relaxed); g_inject.ry.store(ry, std::memory_order_relaxed);
+    g_inject.sticks.store(sticks != 0, std::memory_order_relaxed);
+    g_inject.until_ns.store(ms ? armTicksToNs(armGetSystemTick()) + ms * 1000000ull : 0, std::memory_order_release);
 }
 HMODULE LoadLibraryA(LPCSTR name) {
     return (name && !strcasecmp(name, "xinput1_4.dll")) ? (HMODULE)&g_pad : nullptr;
@@ -533,8 +571,17 @@ void* GetProcAddress(HMODULE m, LPCSTR name) {
     if (m == (HMODULE)&g_pad && name && !strcmp(name, "XInputGetState")) return (void*)&nx_xinput_get_state;
     return nullptr;
 }
-HMODULE GetModuleHandleA(LPCSTR) { return nullptr; }
-BOOL GetModuleHandleExA(DWORD, LPCSTR, HMODULE* out) { if (out) *out = nullptr; return FALSE; }
+// The whole program (game code, runtime, Mesa, libnx) is one statically linked NRO: every code address belongs to
+// "the executable", whose base is _start (ELF address 0). The sampler writes <address - base + 0x140000000>;
+// switch/tools/nxprof.py subtracts the 0x140000000 again and symbolises against switch/build/lswtcs.elf.
+extern "C" void _start();
+HMODULE GetModuleHandleA(LPCSTR name) { return name ? nullptr : (HMODULE)(uintptr_t)&_start; }
+BOOL GetModuleHandleExA(DWORD flags, LPCSTR addr, HMODULE* out) {
+    const uintptr_t base = (uintptr_t)&_start, a = (uintptr_t)addr;
+    const bool ours = (flags & 0x4u /* FROM_ADDRESS */) && a >= base && a < base + 0x20000000u;
+    if (out) *out = ours ? (HMODULE)base : nullptr;
+    return ours;
+}
 DWORD GetModuleFileNameA(HMODULE, LPSTR buf, DWORD n) { if (buf && n) buf[0] = 0; return 0; }
 
 // ---- memory ------------------------------------------------------------------------------------

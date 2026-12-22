@@ -236,7 +236,7 @@ extern "C" volatile int  g_emit_fn = 0;
 // 2-node parent cycle (e.g. 0xA0037FDC ↔ 0xA0310718) that spins the compiler parser
 // forever. Defined here (C++ linkage) to match the `extern int`/`extern uint32_t[]`
 // decls in ppc_recomp.468.cpp. LSWTCS_CYCLEGUARD=0 disables. GIL ⇒ single-threaded.
-int      _cycleguard_on = []{ const char* e = getenv("LSWTCS_CYCLEGUARD"); return (e && e[0]=='0') ? 0 : 1; }();
+int      _cycleguard_on = []{ const char* e = getenv("LSWTCS_CYCLEGUARD"); return (e && e[0]=='1') ? 1 : 0; }();
 uint32_t _adc8_hist[1024];
 int      _adc8_n = 0;
 
@@ -248,6 +248,17 @@ extern "C" void dbg_ram_dump() {
     std::lock_guard<std::mutex> lk(g_dbg_mutex);
     FILE* f = fopen("trace.log", "wb");
     if (f) { fwrite(g_dbg_buf, 1, g_dbg_len, f); fclose(f); }
+}
+
+// USB link (switch/source/usb_link.cpp, `get trace.log`): read the RAM trace in pieces without holding the
+// mutex across the transfer. Returns the bytes copied (0 past the end or with the trace off).
+extern "C" size_t lsw_dbg_ram_len() { std::lock_guard<std::mutex> lk(g_dbg_mutex); return g_dbg_on ? g_dbg_len : 0; }
+extern "C" size_t lsw_dbg_ram_read(size_t off, char* out, size_t cap) {
+    std::lock_guard<std::mutex> lk(g_dbg_mutex);
+    if (!g_dbg_on || off >= g_dbg_len) return 0;
+    size_t n = g_dbg_len - off; if (n > cap) n = cap;
+    memcpy(out, g_dbg_buf + off, n);
+    return n;
 }
 
 // Lazy init on first dbg_ram call (NOT static-init time — spawning std::thread
@@ -412,9 +423,94 @@ static int g_imlog_left_fwd();
 // LSWTCS_GETMODE: 0 = old model, get = put (claims even the segment still being recorded is done, so
 // D3D re-patches shader slots in place that the deferred walk has not read yet -> wrong vfetch strides
 // in the shadow pass); 1 (default) = get = max(get, fence): only the awaited fence is completed.
+static bool cp_active();
+static void cp_kick_and_wait();
+static bool cp_wait_until(bool (*pred)(void*), void* arg);   // poll pred off the rotation until true or a full walk round passed
+// DIAG: CP timeline (trigger file "cptrace": records ~60 ms of events, dumped as [CPTRACE] lines). Event kinds:
+// K kick seen (wptr), B/E walk begin/end (pos, wptr), F/f guest fence wait begin/end (fence, put), n fence free,
+// I interrupt (mask), S/s swap-packet present wait begin/end, V VdSwap (guest), T turn switch (tid = old id, a = new id, b = wptr).
+int lsw_cpev_tid();   // this thread's scheduler id (g_sched_id, declared further down)
+struct CpEv { uint64_t t; uint32_t a, b; char k; uint8_t tid; };
+static CpEv g_cpev[4096]; static std::atomic<uint32_t> g_cpev_n{0}; static std::atomic<bool> g_cpev_on{false};
+static uint64_t g_cpev_t0 = 0;
+uint64_t lsw_cpev_now();
+static inline void cpev(char k, uint32_t a, uint32_t b, int tid) {
+    if (!g_cpev_on.load(std::memory_order_relaxed)) return;
+    const uint32_t i = g_cpev_n.fetch_add(1, std::memory_order_relaxed);
+    if (i < 4096) { g_cpev[i] = CpEv{lsw_cpev_now(), a, b, k, uint8_t(tid)}; }
+}
+static std::atomic<int> g_cp_state{0};     // CP thread: 0 idle, 1 walking, 2 waiting to post a frame (render thread), 3 waiting for the turn
+static uint32_t g_rb_rptr_writeback = 0;   // ring read-pointer write-back address (VdEnableRingBufferRPtrWriteBack)
+static uint32_t g_rb_rptr_dwords = 0;      // host read pointer (dwords from g_rb_base)
+uint64_t g_cp_hook_calls[3], g_cp_hook_free[3], g_cp_hook_forced[3];   // DIAG per wait hook: fence / ring wrap / phase
+uint32_t g_cp_mirror = 0;
+uint64_t g_cp_mirror_hits[16], g_cp_hook_diag[3], g_cp_fence_lag[8];   // DIAG: put - fence of the fences actually waited for
+static thread_local uint64_t t_vdswap_ns = 0;   // this guest thread's last VdSwap (gp_now)
+struct FenceCaller { uint32_t lr; uint64_t waits, forced, skipped; };
+static FenceCaller g_fence_callers[16]; static int g_fence_caller_n = 0;
+static FenceCaller* fence_caller(uint32_t lr) {
+    for (int i = 0; i < g_fence_caller_n; ++i) if (g_fence_callers[i].lr == lr) return &g_fence_callers[i];
+    if (g_fence_caller_n >= 16) return nullptr;
+    g_fence_callers[g_fence_caller_n] = FenceCaller{lr, 0, 0, 0};
+    return &g_fence_callers[g_fence_caller_n++];
+}
 extern "C" void ppc_ringbuf_advance_get(uint8_t* base, uint32_t gpu_obj_addr, void* ctxp) {
-    pm4_walk_now(ctxp);   // consume what was submitted before claiming the GPU caught up
     static int mode = -1; if (mode < 0) { const char* e = getenv("LSWTCS_GETMODE"); mode = e ? atoi(e) : 1; }
+    ++g_cp_hook_calls[0];
+    if (cp_active() && mode == 1 && ctxp) {
+        // CP thread: the fence words are really written by the walk (pm4_write_addr_ok), so a fence already passed
+        // needs no wait at all; otherwise ask the CP thread to catch up with everything kicked so far and look again.
+        // The old "GPU caught up" store below stays as the safety net (a fence the game never kicked).
+        uint32_t get_mirror_addr = PPC_LOAD_U32(gpu_obj_addr + 10896);
+        uint32_t put_val         = PPC_LOAD_U32(gpu_obj_addr + 10908);
+        uint32_t fence           = static_cast<PPCContext*>(ctxp)->r4.u32;
+        if (get_mirror_addr < 0x80000000u) return;
+        g_cp_mirror = get_mirror_addr;
+        // sub_822AE698 returns once (put - fence) >= (put - get): the fence itself completed counts (the old strict test
+        // below stores get = fence in that case, the same outcome).
+        auto done = [&] { std::atomic_thread_fence(std::memory_order_acquire); uint32_t get = PPC_LOAD_U32(get_mirror_addr);
+                          return !fence || (uint32_t)(put_val - fence) >= (uint32_t)(put_val - get); };
+        if (done()) { ++g_cp_hook_free[0]; cpev('n', fence, put_val, lsw_cpev_tid()); return; }
+        { const uint32_t lag = put_val - fence; ++g_cp_fence_lag[lag < 7 ? lag : 7]; }
+        // Per caller (lr): D3D's present throttle (BlockOnFence(put-2) right after the swap) waits for a fence whose
+        // segment this very thread kicks only after the wait, so waiting for the CP is futile there: once a caller's
+        // waits have nearly all ended unsatisfied, the hook stores the "caught up" value at once (what the synchronous
+        // walk always did) instead of first waiting out the CP's current walk (2026-12-21 CPTRACE: 2.3-2.8 ms a frame).
+        // The hook sits after sub_822AE698's prologue (ctx.lr is the __savegprlr return): the real caller is the saved
+        // lr on the stack, [entry r1 - 8] = [r1 + 136]. (LSWTCS_AE698EXIT=1 makes the guest skip its own poll loop,
+        // so this hook is the whole fence wait.)
+        const uint32_t r1 = static_cast<PPCContext*>(ctxp)->r1.u32;
+        const uint32_t lr = (r1 >= 0x70000000u && r1 < 0xC0000000u) ? PPC_LOAD_U32(r1 + 136) : uint32_t(static_cast<PPCContext*>(ctxp)->lr);
+        FenceCaller* fc = fence_caller(lr);
+        // The present throttle: BlockOnFence(put-2) within ~1.5 ms after this thread's VdSwap. Its segment is kicked by
+        // this thread only after the wait (CPTRACE 2026-12-21: every one of these waits ended unsatisfied after the
+        // CP's current walk, 2.3-3 ms), so the wait is skipped and the "caught up" value stored at once, as before.
+        // LSWTCS_CPTHREAD_THROTTLE=1 keeps the wait.
+        // 2026-12-21 (build35-40): skipping that wait broke the force-object particles and flashed black frames on
+        // hardware: the guest took "caught up" as leave to rewrite its dynamic vertex buffers while the CP thread was
+        // still recording the kicked segments that read them. The wait now always runs through a full walk round
+        // first (everything kicked is recorded before the lie); LSWTCS_CPTHREAD_THROTTLE=0 restores the skip (A/B only).
+        static const bool keep_throttle = [] { const char* e = getenv("LSWTCS_CPTHREAD_THROTTLE"); return !(e && e[0] == '0'); }();
+        const bool after_swap = !keep_throttle && t_vdswap_ns && lsw_cpev_now() - t_vdswap_ns < 1500000ull;
+        if (after_swap || (!keep_throttle && fc && fc->waits >= 8 && fc->forced * 10 >= fc->waits * 8)) {
+            ++fc->skipped; ++g_cp_hook_forced[0]; cpev('x', fence, put_val, lsw_cpev_tid());
+            if ((uint32_t)(fence - put_val) < 0x80000000u && fence != put_val) fence = put_val;
+            PPC_STORE_U32(get_mirror_addr, fence);
+            return;
+        }
+        cpev('F', fence, put_val, lsw_cpev_tid());
+        const bool okw = cp_wait_until([](void* a) { return (*static_cast<decltype(done)*>(a))(); }, &done);
+        cpev('f', fence, PPC_LOAD_U32(get_mirror_addr), lsw_cpev_tid());
+        if (fc) { ++fc->waits; if (!okw) ++fc->forced; }
+        if (okw) return;
+        if (++g_cp_hook_forced[0] <= 6)
+            dbg_ram("[CP] fence wait not satisfied by the walk: fence=0x%X put=0x%X get=0x%X mirror=0x%08X wptr=%u walk=%u\n", fence, put_val,
+                    PPC_LOAD_U32(get_mirror_addr), get_mirror_addr, PPC_LOAD_U32(0x7FC80714u), g_rb_rptr_dwords);
+        if ((uint32_t)(fence - put_val) < 0x80000000u && fence != put_val) fence = put_val;
+        PPC_STORE_U32(get_mirror_addr, fence);
+        return;
+    }
+    pm4_walk_now(ctxp);   // consume what was submitted before claiming the GPU caught up
     uint32_t get_mirror_addr = PPC_LOAD_U32(gpu_obj_addr + 10896);
     uint32_t put_val         = PPC_LOAD_U32(gpu_obj_addr + 10908);
     if (get_mirror_addr < 0x80000000u) return;
@@ -451,6 +547,24 @@ extern "C" void lswtcs_ad778_get(uint8_t* base, uint32_t dev, uint32_t start, vo
     static int on = -1;
     if (on < 0) { const char* e = getenv("LSWTCS_GETPHASE"); on = (!e || e[0] != '0') ? 1 : 0; }
     if (!on) return;
+    ++g_cp_hook_calls[1];
+    if (cp_active() && ctxp) {
+        // sub_822AD778's own exit test on the ring GET word [mirror+60] (the CP thread writes the read pointer back
+        // after each walk): window [start, end) with end = (start+len) & mask; free when GET is outside it.
+        uint32_t mirror = PPC_LOAD_U32(dev + 10896);
+        if (mirror < 0x80000000u) return;
+        const uint32_t len = static_cast<PPCContext*>(ctxp)->r5.u32, mask = PPC_LOAD_U32(dev + 14884), end = (start + len) & mask;
+        auto free_now = [&] { std::atomic_thread_fence(std::memory_order_acquire); const uint32_t get = PPC_LOAD_U32(mirror + 60);
+                              return start < end ? (start >= get || get > end) : (get <= start && get > end); };
+        if (++g_cp_hook_diag[1] <= 6)
+            dbg_ram("[CP] ring-wrap wait: start=0x%X len=0x%X mask=0x%X end=0x%X GET[mirror+60]=0x%X writeback=0x%08X mirror+60=0x%08X walk=%u\n",
+                    start, len, mask, end, PPC_LOAD_U32(mirror + 60), g_rb_rptr_writeback, mirror + 60, g_rb_rptr_dwords);
+        if (free_now()) { ++g_cp_hook_free[1]; return; }
+        if (cp_wait_until([](void* a) { return (*static_cast<decltype(free_now)*>(a))(); }, &free_now)) return;
+        ++g_cp_hook_forced[1];
+        PPC_STORE_U32(mirror + 60, start);
+        return;
+    }
     pm4_walk_now(ctxp);   // ring-space wait: consume the ring so the window really is free
     uint32_t mirror = PPC_LOAD_U32(dev + 10896);
     if (mirror >= 0x80000000u)   // GPU physical space (0xA0xxxxxx) — no upper bound
@@ -461,6 +575,23 @@ extern "C" void lswtcs_ad6a0_phase(uint8_t* base, uint32_t dev, uint32_t phase, 
     static int on = -1;
     if (on < 0) { const char* e = getenv("LSWTCS_GETPHASE"); on = (!e || e[0] != '0') ? 1 : 0; }
     if (!on) return;
+    ++g_cp_hook_calls[2];
+    if (cp_active() && ctxp) {
+        // sub_822AD6A0's own exit test on the phase word v = [mirror+4]: d = (phase - v) & 3; reached when d == 0, or
+        // d == 1 and r4 <= (v & ~3).
+        uint32_t mirror = PPC_LOAD_U32(dev + 10896);
+        if (mirror < 0x80000000u) return;
+        const uint32_t r4 = static_cast<PPCContext*>(ctxp)->r4.u32;
+        auto reached = [&] { std::atomic_thread_fence(std::memory_order_acquire); const uint32_t v = PPC_LOAD_U32(mirror + 4), d = (phase - v) & 3u;
+                             return d == 0 || (d == 1 && r4 <= (v & ~3u)); };
+        if (++g_cp_hook_diag[2] <= 6)
+            dbg_ram("[CP] phase wait: phase=0x%X r4=0x%X v[mirror+4]=0x%X walk=%u wptr=%u\n", phase, r4, PPC_LOAD_U32(mirror + 4), g_rb_rptr_dwords, PPC_LOAD_U32(0x7FC80714u));
+        if (reached()) { ++g_cp_hook_free[2]; return; }
+        if (cp_wait_until([](void* a) { return (*static_cast<decltype(reached)*>(a))(); }, &reached)) return;
+        ++g_cp_hook_forced[2];
+        PPC_STORE_U32(mirror + 4, phase);
+        return;
+    }
     pm4_walk_now(ctxp);   // GPU-phase wait: execute what was submitted before reporting the phase reached
     uint32_t mirror = PPC_LOAD_U32(dev + 10896);
     // The mirror block lives in GPU physical memory (0xA0xxxxxx, e.g. 0xA0214000)
@@ -472,9 +603,7 @@ extern "C" void lswtcs_ad6a0_phase(uint8_t* base, uint32_t dev, uint32_t phase, 
 // ── Ring buffer state (set by VdInitializeRingBuffer / VdEnableRingBufferRPtrWriteBack)
 static uint32_t g_rb_base  = 0;
 static uint32_t g_rb_size  = 0;
-static uint32_t g_rb_rptr_writeback = 0;
 static uint32_t g_rb_rptr_block_log2 = 6;  // default: 64-dword blocks
-static uint32_t g_rb_rptr_dwords = 0;      // host read pointer (dwords from g_rb_base)
 
 // ── Graphics interrupt callback (set by VdSetGraphicsInterruptCallback)
 // Called per-frame: r3=source (0=VBlank, 1=CP swap done), r4=user_data
@@ -679,6 +808,7 @@ static std::mutex               g_sched_mtx;
 static std::condition_variable  g_sched_cv;
 static int   g_sched_turn  = -1;          // id whose turn it is, or -1 = idle (claimable)
 static int   g_sched_count = 0;           // highest registered id + 1
+extern "C" int lsw_sched_count() { return g_sched_count; }
 static bool  g_sched_runnable[LSW_SCHED_MAX] = {};
 static bool  g_sched_alive[LSW_SCHED_MAX]    = {};
 static std::atomic<int> g_sched_next_id{1};   // 0 reserved for the main thread
@@ -710,6 +840,8 @@ static int schedprof_on() { static int v = -1; if (v < 0) { const char* e = gete
 extern "C" __attribute__((weak)) uint64_t lsw_thread_token() { return 0; }
 extern "C" __attribute__((weak)) uint64_t lsw_thread_cpu_ns(uint64_t) { return 0; }
 static uint64_t g_sp_token[LSW_SCHED_MAX], g_sp_cpu_last[LSW_SCHED_MAX];
+extern "C" uint64_t lsw_sched_token(int id) { return (id >= 0 && id < LSW_SCHED_MAX) ? g_sp_token[id] : 0; }
+extern "C" int lsw_sched_count();
 static void sched_turn_set(int n) {   // caller holds g_sched_mtx
     if (schedprof_on() && n != g_sched_turn) {
         static LARGE_INTEGER f{}; if (!f.QuadPart) QueryPerformanceFrequency(&f);
@@ -742,6 +874,8 @@ static void sched_turn_set(int n) {   // caller holds g_sched_mtx
             g_sp_lastdump = now; g_sp_switches = 0;
         }
     }
+    if (g_cpev_on.load(std::memory_order_relaxed) && n != g_sched_turn && g_base)   // CPTRACE 'T': turn -> id n (255 = idle), b = CP_RB_WPTR
+        cpev('T', n < 0 ? 255u : uint32_t(n), PPC_LOAD_U32(0x7FC80714u), g_sched_turn < 0 ? 255 : g_sched_turn);
     g_sched_turn = n;
     if (sched_wake1() && n >= 0 && n < LSW_SCHED_MAX) g_sched_cv_id[n].notify_one();
 }
@@ -815,51 +949,74 @@ static int sched_next_locked(int from) {
 // scene/level load time goes (Switch 2026-10-09: ~80% of a 3.8 s level load is guest code on the main thread).
 static HANDLE g_sp_thread[LSW_SCHED_MAX] = {};
 extern std::atomic<uint64_t> g_file_bytes_read;
+extern "C" __attribute__((weak)) void lsw_profiler_thread_setup() {}   // Switch: core / priority of the sampler thread
+extern "C" __attribute__((weak)) uint64_t lsw_sample_lr() { return 0; }   // Switch shim: lr of the last GetThreadContext
+extern "C" __attribute__((weak)) void lsw_profiler_sleep() { Sleep(1); }    // Switch: jittered 0.7-1.2 ms
+int g_sampleprof_extra = -1;   // a host thread with a scheduler slot that works off the rotation (the CP thread): sampled every tick too
 static void sampleprof_loop(int mode) {
-    std::unordered_map<uint64_t, uint32_t> hist; uint64_t samples = 0, idle = 0, t_dump = GetTickCount64();
+    lsw_profiler_thread_setup();
+    std::unordered_map<uint64_t, uint32_t> hist, hist_lr; uint64_t samples = 0, idle = 0, nohandle = 0, t_dump = GetTickCount64();
+    uint64_t nohandle_id[LSW_SCHED_MAX] = {};
     uint64_t io_last = 0, t_io = 0;
+    // "<sched id> <address> <count>" sorted by count. Exe addresses rebased to the preferred image base (ASLR) so nm
+    // addresses match (Switch: offset from _start + 0x140000000, tools/nxprof.py); others as module+offset.
+    auto dump = [&](std::unordered_map<uint64_t, uint32_t>& h, const char* name) {
+        std::vector<std::pair<uint32_t, uint64_t>> v; v.reserve(h.size());
+        for (auto& kv : h) v.push_back({kv.second, kv.first});
+        std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        FILE* fp = fopen(name, "w");
+        if (!fp) return;
+        fprintf(fp, "# samples=%llu idle=%llu nohandle=%llu distinct=%zu |", (unsigned long long)samples, (unsigned long long)idle,
+                (unsigned long long)nohandle, v.size());
+        for (int i = 0; i < LSW_SCHED_MAX; ++i) if (nohandle_id[i]) fprintf(fp, " nohandle[%d]=%llu", i, (unsigned long long)nohandle_id[i]);
+        fprintf(fp, "\n");
+        const uint64_t exe = uint64_t(reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr)));
+        for (auto& e : v) {
+            uint64_t rip = e.second & 0xFFFFFFFFFFFFull;
+            HMODULE m = nullptr; char name[MAX_PATH] = "?";
+            GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(rip), &m);
+            if (uint64_t(reinterpret_cast<uintptr_t>(m)) == exe)
+                fprintf(fp, "%u %llx %u\n", unsigned(e.second >> 48), (unsigned long long)(rip - exe + 0x140000000ull), e.first);
+            else {
+                if (m) { GetModuleFileNameA(m, name, sizeof name); const char* s = strrchr(name, '\\'); if (s) memmove(name, s + 1, strlen(s)); }
+                fprintf(fp, "%u %s+%llx %u\n", unsigned(e.second >> 48), name, (unsigned long long)(rip - uint64_t(reinterpret_cast<uintptr_t>(m))), e.first);
+            }
+        }
+        fclose(fp);
+    };
     for (;;) {
-        Sleep(1);
+        lsw_profiler_sleep();
         if (mode == 2) {
             const uint64_t io = g_file_bytes_read.load(), now = GetTickCount64();
             if (io != io_last) { io_last = io; t_io = now; }
             if (now - t_io > 250) continue;   // not loading
         }
-        if (((samples + idle) & 1023) == 0 && GetFileAttributesA("sampleprof_reset") != INVALID_FILE_ATTRIBUTES) {
-            DeleteFileA("sampleprof_reset"); hist.clear(); samples = idle = 0; t_dump = GetTickCount64();   // e.g. once the hub is up
+        if (((samples + idle + nohandle) & 1023) == 0 && GetFileAttributesA("sampleprof_reset") != INVALID_FILE_ATTRIBUTES) {
+            DeleteFileA("sampleprof_reset"); hist.clear(); hist_lr.clear(); samples = idle = nohandle = 0;
+            memset(nohandle_id, 0, sizeof nohandle_id); t_dump = GetTickCount64();   // e.g. once the hub is up
         }
+        auto sample = [&](int sid) {
+            HANDLE h = sid < LSW_SCHED_MAX ? g_sp_thread[sid] : nullptr;
+            if (!h) { ++nohandle; if (sid < LSW_SCHED_MAX) ++nohandle_id[sid]; return; }
+            if (SuspendThread(h) == (DWORD)-1) return;
+            CONTEXT c; c.ContextFlags = CONTEXT_CONTROL;
+            BOOL ok = GetThreadContext(h, &c);
+            ResumeThread(h);
+            if (!ok) return;
+            ++hist[(c.Rip & 0xFFFFFFFFFFFFull) | (uint64_t(sid) << 48)]; ++samples;
+            if (const uint64_t lr = lsw_sample_lr()) ++hist_lr[(lr & 0xFFFFFFFFFFFFull) | (uint64_t(sid) << 48)];
+        };
+        const int extra = g_sampleprof_extra;
+        if (extra >= 0) sample(extra);   // the CP thread: where its walk/record time goes (its samples carry its own id)
         int id = g_sched_turn;   // racy read: a sample may land just after a handoff
-        HANDLE h = (id >= 0 && id < LSW_SCHED_MAX) ? g_sp_thread[id] : nullptr;
-        if (!h) { ++idle; continue; }
-        if (SuspendThread(h) == (DWORD)-1) continue;
-        CONTEXT c; c.ContextFlags = CONTEXT_CONTROL;
-        BOOL ok = GetThreadContext(h, &c);
-        ResumeThread(h);
-        if (!ok) continue;
-        ++hist[(c.Rip & 0xFFFFFFFFFFFFull) | (uint64_t(id) << 48)]; ++samples;
+        if (id < 0) { ++idle; continue; }
+        if (id == extra) continue;       // already taken this tick (it holds the turn for a guest callback)
+        sample(id);
         static const uint64_t dump_ms = [] { const char* e = getenv("LSWTCS_SAMPLEPROF_DUMPMS"); return e ? strtoull(e, nullptr, 10) : 20000ull; }();
         if (GetTickCount64() - t_dump > dump_ms) {
             t_dump = GetTickCount64();
-            std::vector<std::pair<uint32_t, uint64_t>> v; v.reserve(hist.size());
-            for (auto& kv : hist) v.push_back({kv.second, kv.first});
-            std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first > b.first; });
-            if (FILE* fp = fopen("sampleprof.txt", "w")) {
-                fprintf(fp, "# samples=%llu idle=%llu distinct=%zu\n", (unsigned long long)samples, (unsigned long long)idle, v.size());
-                // Exe RIPs rebased to the preferred image base (ASLR) so nm addresses match; others as module+offset.
-                const uint64_t exe = uint64_t(reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr)));
-                for (auto& e : v) {
-                    uint64_t rip = e.second & 0xFFFFFFFFFFFFull;
-                    HMODULE m = nullptr; char name[MAX_PATH] = "?";
-                    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(rip), &m);
-                    if (uint64_t(reinterpret_cast<uintptr_t>(m)) == exe)
-                        fprintf(fp, "%u %llx %u\n", unsigned(e.second >> 48), (unsigned long long)(rip - exe + 0x140000000ull), e.first);
-                    else {
-                        if (m) { GetModuleFileNameA(m, name, sizeof name); const char* s = strrchr(name, '\\'); if (s) memmove(name, s + 1, strlen(s)); }
-                        fprintf(fp, "%u %s+%llx %u\n", unsigned(e.second >> 48), name, (unsigned long long)(rip - uint64_t(reinterpret_cast<uintptr_t>(m))), e.first);
-                    }
-                }
-                fclose(fp);
-            }
+            dump(hist, "sampleprof.txt");
+            if (!hist_lr.empty()) dump(hist_lr, "sampleprof_lr.txt");   // callers (lr): what calls the IPC / the waits
         }
     }
 }
@@ -870,7 +1027,7 @@ static void sched_register(int id) {
       if (sp && id < LSW_SCHED_MAX && !g_sp_thread[id])
           g_sp_thread[id] = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, GetCurrentThreadId()); }
     std::unique_lock<std::mutex> lk(g_sched_mtx);
-    if (id < LSW_SCHED_MAX && schedprof_on()) g_sp_token[id] = lsw_thread_token();
+    if (id < LSW_SCHED_MAX) g_sp_token[id] = lsw_thread_token();   // SCHEDPROF cpu= and the Switch watchdog's thread dump
     if (id >= g_sched_count) g_sched_count = id + 1;
     g_sched_alive[id] = true; g_sched_runnable[id] = true;
     if (g_sched_turn == -1) sched_turn_set(id);         // idle → claim immediately
@@ -1090,9 +1247,11 @@ static void walk_off_leave() {
     lsw_offcore_end();
     sched_rejoin_urgent(g_sched_id);
 }
+static uint64_t lsw_turnwait_now();          // gp_now() (defined with the GPU profile counters below)
+static void lsw_turnwait_add(uint64_t ns);   // GP_CPTURN
 struct WalkNeedsTurn {   // guest code / guest waits inside an off-rotation walk: hold the turn meanwhile
     bool was = t_walk_off;
-    WalkNeedsTurn() { if (was) walk_off_leave(); }
+    WalkNeedsTurn() { if (was) { const uint64_t t0 = lsw_turnwait_now(); walk_off_leave(); lsw_turnwait_add(lsw_turnwait_now() - t0); } }
     ~WalkNeedsTurn() { if (was) walk_off_enter(); }
 };
 // Ring-level IB of `len` dwords about to be walked by this thread: go off the rotation if it is worth it.
@@ -1118,6 +1277,22 @@ static void walk_wait_other() {
     std::unique_lock<std::mutex> lk(g_walk_mtx);
     g_walk_cv.wait(lk, [] { const int v = g_walk_off_sid.load(); return v < 0 || v == g_sched_id; });
 }
+
+// ── CP thread (LSWTCS_CPTHREAD=1): the ring walk and the draw record as a real asynchronous command processor ──────
+// Today the walk (pm4_process_ring_flat_impl: PM4 parse, shader lookup, constant and vertex snapshots, ~7 ms of a
+// Switch hub frame) runs on whichever guest thread waits for the GPU (VdSwap, fence / ring-space / phase waits), holding
+// the scheduler turn, so core 0 pays for it and the waiting thread cannot do anything else. With the CP thread it runs
+// on a host thread of its own (Switch: core 2, below the glthread worker), which polls the ring write pointer every
+// millisecond like the 360's CP and walks whatever was kicked; guest threads that need the GPU caught up ask for a walk
+// and wait off the rotation (cp_kick_and_wait), so the game's other threads keep core 0. Guest code inside the walk (the
+// graphics interrupt callback) takes the turn for its duration (WalkNeedsTurn, as LSWTCS_WALKOFF does), on a guest
+// stack and PCR of the CP thread's own, like the XAudio client worker. Defined after the walker, before VdSwap.
+static bool cp_active();
+static void cp_kick();              // VdSwap: the walk (and the present, at the SWAP packet) proceeds on the CP thread
+static void cp_kick_and_wait();
+static void cp_start(uint32_t toc);
+static void walk_pause_for_guest();
+static thread_local bool t_cp_thread = false;   // this is the CP thread (walks without the turn)
 
 // DIAG: one-line scheduler snapshot (turn holder, alive/runnable ids), called from a host thread.
 extern "C" void lswtcs_sched_snapshot() {
@@ -1496,6 +1671,119 @@ extern "C" uint32_t ppc_alloc_main_thread_pcr() {
 
     }
     return pcr;
+}
+
+// DIAG (LSWTCS_SHCREPLAY=<file>): the first runtime shader compile parses this file as its vertex-shader source
+// instead of the game's (e.g. a shader_abort_N.hlsl saved on the console), to replay a failing compile on PC.
+// A leading "// LSWTCS compile abort" line is skipped. Returns the guest copy (0 = no replay).
+extern "C" uint32_t lswtcs_shc_replay(uint32_t* outlen) {
+    static int done = 0;
+    const char* path = getenv("LSWTCS_SHCREPLAY");
+    if (done || !path || !path[0]) return 0;
+    done = 1;
+    FILE* f = fopen(path, "rb");
+    if (!f) { printf("[SHCREPLAY] cannot open %s\n", path); return 0; }
+    std::string s; char buf[4096]; size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) s.append(buf, n);
+    fclose(f);
+    if (s.compare(0, 23, "// LSWTCS compile abort") == 0) { size_t e = s.find('\n'); s.erase(0, e == std::string::npos ? s.size() : e + 1); }
+    uint32_t a = g_phys_alloc((uint32_t)s.size() + 16);
+    if (!a) return 0;
+    memcpy(lsw_host(a), s.c_str(), s.size() + 1);
+    *outlen = (uint32_t)s.size();
+    printf("[SHCREPLAY] %s -> 0x%08X len %u\n", path, a, *outlen); fflush(stdout);
+    return a;
+}
+
+// Text rename (LSWTCS_TEXTPATCH; default on for the Switch build, off on PC): every "Xbox" the player can read becomes
+// "NS-Box" ("Xbox LIVE" -> "Co-Op", "Xbox 360" -> "Nintendo Switch", all-caps "XBOX" -> "NS-BOX"; case-insensitive).
+// Game text: the loader sub_8244E2B0 (stuff\text\*.txt) fills a string-pointer table; afterwards each changed string
+// gets a copy in guest memory from g_phys_alloc and its entry is repointed (the loader's arena has no slack; the table
+// follows it). Called from ppc_recomp.394.cpp. Executable: lswtcs_text_patch_image() rewrites three system messages
+// in place at boot (each fits in its own NUL padding). Internal strings (button markup keys, _XBOX shader defines,
+// compiler messages) are never touched.
+static bool lswtcs_text_patch_on() {
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("LSWTCS_TEXTPATCH");
+#ifdef __SWITCH__
+        on = (e && e[0] == '0') ? 0 : 1;
+#else
+        on = (e && e[0] == '1') ? 1 : 0;
+#endif
+    }
+    return on != 0;
+}
+// Returns true and fills out if s contains "xbox".
+static bool lswtcs_nsbox_rewrite(const char* s, size_t len, std::string& out) {
+    static const struct { const char* from; const char* to; } kRules[] = {   // first match wins at each position
+        {"xbox live", "Co-Op"}, {"xbox 360", "Nintendo Switch"}, {"xbox", nullptr}};
+    out.clear(); out.reserve(len + 16);
+    bool hit = false;
+    for (size_t k = 0; k < len; ) {
+        bool done = false;
+        for (const auto& r : kRules) {
+            size_t n = strlen(r.from);
+            if (k + n > len || strncasecmp(s + k, r.from, n) != 0) continue;
+            if (r.to) out += r.to;
+            else out += (s[k] == 'X' && s[k + 1] == 'B' && s[k + 2] == 'O' && s[k + 3] == 'X') ? "NS-BOX" : "NS-Box";
+            k += n; hit = done = true;
+            break;
+        }
+        if (!done) out.push_back(s[k++]);
+    }
+    return hit;
+}
+extern "C" void lswtcs_text_patch(uint32_t table, uint32_t count) {
+    if (!lswtcs_text_patch_on() || !g_base || table < 0x80000000u || table >= 0xF0000000u || count == 0 || count > 0x10000u) return;
+    int patched = 0;
+    std::string out;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t p = PPC_LOAD_U32(table + i * 4);
+        if (p < 0x80000000u || p >= 0xF0000000u) continue;
+        const char* s = (const char*)lsw_host(p);
+        size_t len = strnlen(s, 4096);
+        if (len < 4 || len >= 4096 || !lswtcs_nsbox_rewrite(s, len, out)) continue;
+        uint32_t a = g_phys_alloc((uint32_t)out.size() + 1);
+        if (!a) break;
+        memcpy(lsw_host(a), out.c_str(), out.size() + 1);
+        PPC_STORE_U32(table + i * 4, a);
+        patched++;
+    }
+    if (patched) { printf("[TEXTPATCH] table 0x%08X: %d strings renamed Xbox -> NS-Box\n", table, patched); fflush(stdout); }
+}
+// CSV text (stuff\text\trc.csv: storage/profile/achievement notices): the key lookup sub_82500F70 returns the value
+// pointer at slot = &entry.value. On a hit whose value names Xbox, the entry is repointed once to a renamed copy, so
+// this and every later lookup return it (ppc_recomp.417.cpp).
+extern "C" void lswtcs_text_patch_entry(uint32_t slot) {
+    if (!lswtcs_text_patch_on() || !g_base || slot < 0x80000000u || slot >= 0xF0000000u) return;
+    uint32_t p = PPC_LOAD_U32(slot);
+    if (p < 0x80000000u || p >= 0xF0000000u) return;
+    const char* s = (const char*)lsw_host(p);
+    size_t len = strnlen(s, 4096);
+    std::string out;
+    if (len < 4 || len >= 4096 || !lswtcs_nsbox_rewrite(s, len, out)) return;
+    uint32_t a = g_phys_alloc((uint32_t)out.size() + 1);
+    if (!a) return;
+    memcpy(lsw_host(a), out.c_str(), out.size() + 1);
+    PPC_STORE_U32(slot, a);
+    printf("[TEXTPATCH] CSV entry renamed: \"%.60s\"\n", out.c_str()); fflush(stdout);
+}
+extern "C" void lswtcs_text_patch_image() {
+    if (!lswtcs_text_patch_on() || !g_base) return;
+    // Player-visible system messages in the executable's .rdata (no-profile warning, storage-device notice, loading).
+    static const uint32_t kStrings[] = {0x820342C0u, 0x82034740u, 0x82034814u};
+    std::string out;
+    int patched = 0;
+    for (uint32_t a : kStrings) {
+        char* s = (char*)lsw_host(a);
+        size_t len = strnlen(s, 1024), room = len;
+        while (room < len + 64 && s[room] == 0 && s[room + 1] == 0) room++;   // NUL padding up to the next string
+        if (!lswtcs_nsbox_rewrite(s, len, out) || out.size() > room) continue;
+        memcpy(s, out.c_str(), out.size() + 1);
+        patched++;
+    }
+    printf("[TEXTPATCH] executable: %d system messages renamed Xbox -> NS-Box\n", patched); fflush(stdout);
 }
 
 PPC_FUNC(__imp__MmAllocatePhysicalMemory) {
@@ -1890,7 +2178,8 @@ PPC_FUNC(__imp__NtWriteFile) {
     ctx.r3.u32 = ok ? 0u : 0xC0000185u;   // STATUS_IO_DEVICE_ERROR
     if (iosb) { PPC_STORE_U32(iosb, ctx.r3.u32); PPC_STORE_U32(iosb + 4, written); }
     { bool content; { std::lock_guard<std::mutex> lk(g_content_mtx); content = g_content_handles.count(handle) != 0; }
-      if (content) dbg_ram("[SAVE] NtWriteFile handle=0x%X off=0x%llX len=0x%X -> wrote 0x%X ok=%d\n", handle, (unsigned long long)pos, length, written, ok ? 1 : 0); }
+      if (content) dbg_ram("[SAVE] NtWriteFile handle=0x%X off=0x%llX len=0x%X -> wrote 0x%X ok=%d\n", handle, (unsigned long long)pos, length, written, ok ? 1 : 0);
+      else dbg_ram("[NtWriteFile] handle=0x%X off=0x%llX len=0x%X -> wrote 0x%X ok=%d lr=0x%08X\n", handle, (unsigned long long)pos, length, written, ok ? 1 : 0, (uint32_t)ctx.lr); }
 }
 
 PPC_FUNC(__imp__NtQueryInformationFile) {
@@ -2754,8 +3043,13 @@ PPC_FUNC(__imp__XMsgCancelIORequest)        { PPC_FUNC_PROLOGUE(); LSW_XSTUB_LOG
 // Trigger-file polls: at most one per 250 ms per call site. GetFileAttributesA is a filesystem query
 // (~10-20 us) and the old count-based limits (every 16 / 256 / 1024 calls) still fired several times a
 // frame on the walker and input paths (the sampling profile's ZwQueryAttributesFile).
+#ifdef __SWITCH__
+#define LSW_TRIGGER_MS 2000   // every poll is a stat() on the SD card = an fs IPC on core 0 (~8 triggers: 0.3 ms per frame at 250 ms)
+#else
+#define LSW_TRIGGER_MS 250
+#endif
 #define LSW_TRIGGER_DUE() ([] { static uint64_t next = 0; uint64_t now = GetTickCount64(); \
-                                if (now < next) return false; next = now + 250; return true; }())
+                                if (now < next) return false; next = now + LSW_TRIGGER_MS; return true; }())
 
 // ── PM4 ring buffer parser ─────────────────────────────────────────────────────
 // Reads big-endian dword at ring-buffer dword index (wraps).
@@ -2767,8 +3061,25 @@ static inline uint32_t rb_read(uint32_t dw_idx) {
 
 // Write a 32-bit value to a guest address (EOS fence completion).
 static void gpu_shm_invalidate(uint32_t phys);
+// Where a CP memory write (EVENT_WRITE / EVENT_WRITE_SHD / MEM_WRITE) may land. The 0xA0000000 physical view holds
+// D3D's GET mirror block (fence word, phase word, ring GET): those writes were skipped while the walk was synchronous
+// (the wait hooks below VdSwap modelled "GPU caught up" instead); the CP thread (LSWTCS_CPTHREAD=1) performs them, so
+// the hooks can see a fence already passed and skip the wait.
+static bool cp_active();
+// A CP write address is a GPU *physical* address (Xenia: TranslatePhysical; D3D's mirror block is at physical
+// 0x01000000, the ring GET write-back at 0x0100003C). Without the CP thread only the 0x8xxxxxxx form is written, as
+// before (the wait hooks model the rest); with it every address is written, at its physical page.
+static inline bool pm4_write_addr_ok(uint32_t wa) {
+    if (cp_active()) return (wa & 0x1FFFFFFFu) >= 0x1000u;   // not the zero page
+    return wa >= 0x80000000u && wa < 0xA0000000u;
+}
+static inline uint32_t pm4_write_ga(uint32_t wa) { return cp_active() ? (0x80000000u | (wa & 0x1FFFFFFFu)) : wa; }
+extern uint32_t g_cp_mirror;              // D3D's GET mirror block (guest address), learnt by the wait hooks
+extern uint64_t g_cp_mirror_hits[16];     // DIAG: CP writes into it, by dword offset
 static inline void pm4_store32(uint32_t ga, uint32_t val) {
     gpu_shm_invalidate(ga & 0x1FFFFFFFu);
+    if (g_cp_mirror && ((ga ^ g_cp_mirror) & 0x1FFFFFC0u) == 0) ++g_cp_mirror_hits[((ga & 0x1FFFFFFFu) >> 2) & 15];
+    if (t_cp_thread) std::atomic_thread_fence(std::memory_order_seq_cst);   // another core reads this fence value
     *(volatile uint32_t*)lsw_host(ga) = __builtin_bswap32(val);
 }
 // GPU memory write as Xenia's command processor does it (EVENT_WRITE_SHD / MEM_WRITE): the low 2
@@ -2838,8 +3149,8 @@ static void pm4_process_ib(uint32_t phys_addr, uint32_t dword_count, int depth =
             } else if ((op == 0x46 || op == 0x58) && body >= 3) {
                 uint32_t write_addr = ib_read(guest_base, pos + 2);
                 uint32_t write_val  = ib_read(guest_base, pos + 3);
-                if (write_addr >= 0x80000000u && write_addr < 0xA0000000u) {
-                    pm4_store32(write_addr, write_val);
+                if (pm4_write_addr_ok(write_addr)) {
+                    pm4_store32(pm4_write_ga(write_addr), write_val);
                     if (s_ib_logged < 32) {
                         dbg_ram("[IB] %s [0x%08X]=0x%08X\n",
                                op == 0x46 ? "EVENT_WRITE" : "EVENT_WRITE_SHD",
@@ -2851,9 +3162,9 @@ static void pm4_process_ib(uint32_t phys_addr, uint32_t dword_count, int depth =
             } else if (op == 0x3d && body >= 1) {
                 uint32_t write_addr = ib_read(guest_base, pos + 1) & ~3u;
                 uint32_t data_cnt   = body - 1;
-                if (write_addr >= 0x80000000u && write_addr < 0xA0000000u) {
+                if (pm4_write_addr_ok(write_addr)) {
                     for (uint32_t i = 0; i < data_cnt; i++)
-                        pm4_store32(write_addr + i * 4, ib_read(guest_base, pos + 2 + i));
+                        pm4_store32(pm4_write_ga(write_addr) + i * 4, ib_read(guest_base, pos + 2 + i));
                     if (s_ib_logged < 32) {
                         dbg_ram("[IB] MEM_WRITE [0x%08X] x%u dwords\n", write_addr, data_cnt);
  s_ib_logged++;
@@ -3033,6 +3344,25 @@ static std::atomic<bool>     g_resolve_pending{false};
 
 // Captured shader microcode loads. g_vs_addr/g_ps_addr are GUEST addresses.
 static uint32_t g_vs_addr = 0, g_vs_size = 0, g_ps_addr = 0, g_ps_size = 0;
+// Constant-block dirty bits since the last recorded draw (the parser sets them per register write, the record clears
+// them): 1 VS float c0-255 (0x4000-0x43FF), 2 PS float (0x4400-0x47FF), 4 fetch (0x4800-0x48FF), 8 bool/loop
+// (0x4900-0x49FF), 16 VS microcode (IM_LOAD), 32 PS microcode. A block whose bits are clear equals the previous
+// draw's: the bridge skips packing it and the record reuses the arena copy without a compare (CP thread profile
+// 2026-12-21: memcmp 10 % + pack_floats 4 % of its work).
+static uint32_t g_cb_dirty = 0xFFu;
+static inline void cb_mark_range(uint32_t reg, uint32_t n) {
+    const uint32_t end = reg + n;
+    if (end <= 0x4000u || reg >= 0x4A00u) return;
+    if (reg < 0x4400u && end > 0x4000u) g_cb_dirty |= 1u;
+    if (reg < 0x4800u && end > 0x4400u) g_cb_dirty |= 2u;
+    if (reg < 0x4900u && end > 0x4800u) g_cb_dirty |= 4u;
+    if (reg < 0x4A00u && end > 0x4900u) g_cb_dirty |= 8u;
+}
+// For the bridge (lsw_gpu_prepare): 1 = the VS float block need not be packed again, 2 = the PS float block.
+extern "C" uint32_t lsw_cb_skip_mask() {
+    static const bool on = [] { const char* e = getenv("LSWTCS_CBDIRTY"); return !(e && e[0] == '0'); }();   // =0: never skip pack_floats
+    return !on ? 0u : (!(g_cb_dirty & 0x11u) ? 1u : 0u) | (!(g_cb_dirty & 0x22u) ? 2u : 0u);
+}
 // DIAG: file "imlog_now" in the working dir -> log the next 400 VS loads ([IMLOG] packet, address,
 // ucode hash, stride field of the first vfetch_full) plus each draw's index count.
 static int g_imlog_left = 0;
@@ -3263,6 +3593,37 @@ static void geom_publish() {
 #include "lsw_gpu_frame.h"
 #define XXH_INLINE_ALL
 #include "xxhash.h"
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#define LSW_HAVE_CRC32 1
+// Page change check with the CRC32C instructions (armv8 +crc): four independent lanes so the 3-cycle CRC latency
+// overlaps, i.e. memory speed. Two CRC32 pairs combined into 64 bits: this compares a page with its own previous
+// content (change detection), not pages with each other, so a 2^-64-ish miss per change is fine. XXH3 (NEON) ran at
+// 1.5 GB/s on the CP thread here (1,159 pages = 3.1 ms a hub frame, 2026-12-21), which cost 3 fps once every page
+// was hashed every frame again (LSWTCS_VHASH_PERIOD=1, see gpu_shm_track).
+// Measured: CRC32C alone changed nothing (2.8 vs 3.1 ms) -> the read of ~4.5 MB of cold guest memory per frame is the
+// floor, DRAM latency-bound with the GPU saturating memory bandwidth at the same time (1.6 GB/s from one core). The
+// streaming prefetch (PRFM PLDL1STRM, LSWTCS_VHASH_PF = bytes ahead, default 1024, 0 = off) raises the number of
+// outstanding misses beyond what the hardware prefetcher does across 4 KB page boundaries, and keeps the page out of L2
+// (the main thread on core 0 shares that L2).
+static inline uint64_t lsw_hash_page_crc(const uint8_t* p, uint32_t n) {
+    static const uint32_t pf = [] { const char* e = getenv("LSWTCS_VHASH_PF"); return e ? uint32_t(atoi(e)) & ~63u : 1024u; }();
+    uint32_t a = 0xFFFFFFFFu, b = 0x12345678u, c = 0x9E3779B9u, d = 0x7F4A7C15u;
+    uint32_t i = 0;
+    if (pf) for (uint32_t k = 0; k < pf && k < n; k += 64) __builtin_prefetch(p + k, 0, 0);
+    for (; i + 32 <= n; i += 32) {
+        if (pf && (i & 63u) == 0) __builtin_prefetch(p + i + pf, 0, 0);
+        uint64_t w0, w1, w2, w3;
+        memcpy(&w0, p + i, 8); memcpy(&w1, p + i + 8, 8); memcpy(&w2, p + i + 16, 8); memcpy(&w3, p + i + 24, 8);
+        a = __crc32cd(a, w0); b = __crc32cd(b, w1); c = __crc32cd(c, w2); d = __crc32cd(d, w3);
+    }
+    for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, p + i, 8); a = __crc32cd(a, w); }
+    for (; i < n; ++i) a = __crc32cb(a, p[i]);
+    return ((uint64_t(a) << 32) | b) + ((uint64_t(c) << 32) | d) * 0x9E3779B97F4A7C15ull;
+}
+#else
+#define LSW_HAVE_CRC32 0
+#endif
 static bool gpudraw_on();
 static uint32_t g_shm_frame = 1;   // bumps per published frame (GPUPROF vertex re-hash counter)
 // ── FRAMEMAP (LSWTCS_FRAMEMAP=1, diagnostic): structure of one guest frame every 600 swaps (max 8).
@@ -3351,6 +3712,9 @@ static void bufwatch_swap() {
 }
 uint64_t g_geom_swaps_pub = 0;   // swap packets seen (all walkers)
 static void gpu_shm_carry_uploads(const LswGpuFrame& from, LswGpuFrame& to);
+// CP thread present (gl_backend.cpp on the Switch): wait for the previous swap's replay, post this one. Weak default:
+// the platform has no asynchronous present, and cp_start refuses the CP thread.
+extern "C" __attribute__((weak)) int lsw_present_post_async(void) { return 0; }
 static void geom_swap_packet(uint32_t swap_fb) {
     ++g_geom_swaps_pub;
     framemap_swap(swap_fb);
@@ -3369,6 +3733,15 @@ static void geom_swap_packet(uint32_t swap_fb) {
         std::lock_guard<std::mutex> lk(g_gpu_frame_mtx);   // the render thread takes present under it
         if (g_gpu_frame_ready) gpu_shm_carry_uploads(g_gpu_frame_present, g_gpu_frame_build);
         std::swap(g_gpu_frame_build, g_gpu_frame_present); g_gpu_frame_build.clear(); g_gpu_frame_ready = true; ++g_shm_frame; }
+    if (t_cp_thread) {   // CP thread: post the frame here (VdSwap no longer waits for the walk), one frame in flight
+        const uint64_t t0 = gp_now();
+        cpev('S', swap_fb, 0, g_sched_id);
+        g_cp_state.store(2, std::memory_order_relaxed);
+        lsw_present_post_async();
+        g_cp_state.store(1, std::memory_order_relaxed);
+        cpev('s', swap_fb, 0, g_sched_id);
+        g_gpuprof[GP_RTWAIT] += gp_now() - t0;
+    }
     if (g_geom_vert_count == 0) return;   // duplicate swap marker with nothing drawn: keep last frame
     geom_publish();
     geom_reset_build();
@@ -3831,15 +4204,43 @@ static void gpu_shm_track(LswGpuFrame& f, uint32_t a, uint32_t sz) {
     // counter needs it).
     static int once = -1; if (once < 0) { const char* e = getenv("LSWTCS_SHMONCE"); once = (e && e[0] == '0') ? 0 : 1; }
     constexpr uint32_t kShmStableFrames = 8;
+    // LSWTCS_VHASH_PERIOD (default 1 = every frame): with N > 1 a page unchanged for kShmStableFrames frames is
+    // re-hashed only every N-th frame (staggered by page number). Hashing the ~1,060 pages (4.3 MB) a hub frame
+    // references cost ~2.1 ms of core 0 per frame on the Switch (sampling profile 2026-12-20) although almost none of
+    // them ever change, so N=4 was the default for a day. WRONG for ring-allocated dynamic vertex data: the game's
+    // particle pool rewrites a page only when the ring wraps, the page counts as long-static in between, and a wrap
+    // that lands on an off-turn frame replays the previous lap's particles for up to N-1 frames (force sparkles
+    // cycling between two particle sets, hub, 2026-12-21; bisected with CP thread / constant reuse / sub-resolve
+    // off, fixed by N=1). With the CP thread (LSWTCS_CPTHREAD=1) the hashing runs on core 2, off the frame's critical
+    // path, so every-frame hashing costs nothing visible. Pages a CP write landed on (epoch 0) and pages that changed
+    // recently are hashed every frame in any mode, and every page in the 3 frames after a burst of file reads.
+    static int period = -1; if (period < 0) { const char* e = getenv("LSWTCS_VHASH_PERIOD"); period = e ? atoi(e) : 1; if (period < 1) period = 1; }
+    static uint32_t io_frame = 0, burst_until = 0; static uint64_t io_last = 0;
+    if (io_frame != g_shm_frame) {
+        io_frame = g_shm_frame;
+        const uint64_t io = g_file_bytes_read.load();
+        if (io - io_last > (256u << 10)) burst_until = g_shm_frame + 3;
+        io_last = io;
+    }
+    const bool stagger = period > 1 && g_shm_frame >= burst_until;
     for (uint32_t p = p0; p <= p1; ++p) {
         GpuShmPage& pg = g_shm_pages[p];
         bool dirty = always != 0;
-        if (pg.epoch != g_shm_epoch &&
+        if (stagger && pg.frame != g_shm_frame && pg.epoch != 0 && pg.valid && pg.stable >= kShmStableFrames &&
+            ((g_shm_frame + p) % uint32_t(period)) != 0) {
+            pg.frame = g_shm_frame; pg.epoch = g_shm_epoch;   // long-static page, not its turn: taken as unchanged
+            ++g_gpuprof[GP_N_PAGESKIP];
+        } else if (pg.epoch != g_shm_epoch &&
             !(once && pg.frame == g_shm_frame && pg.epoch != 0 && pg.valid && pg.stable >= kShmStableFrames)) {
-            // XXH3 (SIMD: AVX2 here, NEON on Switch); LSWTCS_XXH3=0 = the scalar lsw_hash_bytes (A/B).
-            static int xxh = -1; if (xxh < 0) { const char* e = getenv("LSWTCS_XXH3"); xxh = (e && e[0] == '0') ? 0 : 1; }
+            // LSWTCS_PAGEHASH: 2 = CRC32C instructions (default where available: Switch), 1 = XXH3 (SIMD: AVX2 on PC,
+            // NEON on Switch; the PC default), 0 = the scalar lsw_hash_bytes (A/B).
+            static int hm = -1; if (hm < 0) { const char* e = getenv("LSWTCS_PAGEHASH"); hm = e ? atoi(e) : (LSW_HAVE_CRC32 ? 2 : 1); if (hm == 2 && !LSW_HAVE_CRC32) hm = 1; }
             const uint8_t* src = phys + (size_t(p) << kShmPageShift);
-            uint64_t h = xxh ? XXH3_64bits(src, kShmPageSize) : lsw_hash_bytes(src, kShmPageSize);
+#if LSW_HAVE_CRC32
+            uint64_t h = hm == 2 ? lsw_hash_page_crc(src, kShmPageSize) : hm ? XXH3_64bits(src, kShmPageSize) : lsw_hash_bytes(src, kShmPageSize);
+#else
+            uint64_t h = hm ? XXH3_64bits(src, kShmPageSize) : lsw_hash_bytes(src, kShmPageSize);
+#endif
             ++g_gpuprof[GP_N_PAGEHASH];
             if (pg.frame == g_shm_frame) { ++g_gpuprof[GP_N_REHASH]; if (pg.valid && pg.hash != h) { ++g_gpuprof[GP_N_MIDCHANGE]; ++g_gpuprof[GP_N_MID_WALK + g_shm_epoch_src];
                 if (late) {   // LSWTCS_SHMLATE: the earlier draws of this frame get the new bytes too
@@ -4193,8 +4594,8 @@ static bool gpu_record_draw_impl(uint32_t initiator, uint32_t dma_base, uint32_t
         off_out = f.alloc(size ? size : 16); if (size) memcpy(f.arena.data() + off_out, src0, size); };
     // LSWTCS_CBDEDUP (default on): a constant block identical to the previous draw's reuses its arena copy.
     static int cbdedup = -1; if (cbdedup < 0) { const char* e = getenv("LSWTCS_CBDEDUP"); cbdedup = (e && e[0] == '0') ? 0 : 1; }
-    auto put_cb = [&](int kind, const void* src0, uint32_t size, uint32_t& off_out) {
-        off_out = f.put_block(kind, size ? size : 16, src0, size, nullptr, 0, cbdedup == 1); };
+    auto put_cb = [&](int kind, const void* src0, uint32_t size, uint32_t& off_out, bool same = false) {
+        off_out = f.put_block(kind, size ? size : 16, src0, size, nullptr, 0, cbdedup == 1, same); if (same) ++g_gpuprof[GP_N_CBSKIP]; };
     r.cb_sys_size = d.system_constants_size; put_cb(0, d.system_constants, d.system_constants_size, r.cb_sys_off);
     // Float constants are bound as root CBVs, which have no size: a relative read c[a0+N] past the
     // block would return the next draw's arena bytes (NaN / huge -> exploded shadow-pass vertices).
@@ -4211,16 +4612,22 @@ static bool gpu_record_draw_impl(uint32_t initiator, uint32_t dma_base, uint32_t
           static const char* const kNames[4] = {"OFF (no padding)", "PS constants", "zeros (Xenia)", "wrap mod 256"};
           printf("[CBPAD] mode %d: %s\n", cbpad, kNames[cbpad]); fflush(stdout);
       } }
-    auto put_float = [&](int kind, const float* src0, uint32_t count, const uint32_t* tail, uint32_t& size_out, uint32_t& off_out) {
+    auto put_float = [&](int kind, const float* src0, uint32_t count, const uint32_t* tail, uint32_t& size_out, uint32_t& off_out, bool same) {
         size_out = count * 16;
-        if (!cbpad || count < 256) { put_cb(kind, src0, size_out, off_out); return; }
+        if (!cbpad || count < 256) { put_cb(kind, src0, size_out, off_out, same); return; }
         const void* b = (tail && cbpad == 1) ? (const void*)tail : (tail && cbpad == 3) ? (const void*)src0 : nullptr;
-        off_out = f.put_block(kind, 512 * 16, src0, size_out, b, b ? 512 * 16 - size_out : 0, cbdedup == 1);
+        if (b == tail && tail && (g_cb_dirty & 2u)) same = false;   // the padding is the live PS constants
+        off_out = f.put_block(kind, 512 * 16, src0, size_out, b, b ? 512 * 16 - size_out : 0, cbdedup == 1, same);
+        if (same) ++g_gpuprof[GP_N_CBSKIP];
     };
-    put_float(1, d.vs_float, d.vs_float_count, &g_xe_regs[0x4400], r.cb_vsf_size, r.cb_vsf_off);   // SHADER_CONSTANT_256_X
-    put_float(2, d.ps_float, d.ps_float_count, nullptr, r.cb_psf_size, r.cb_psf_off);
-    put_cb(3, d.bool_loop, 40 * 4, r.cb_bool_off);
-    put_cb(4, d.fetch, 192 * 4, r.cb_fetch_off);
+    // LSWTCS_CBDIRTY=0: no reuse without a compare (A/B for constant-tracking doubts: a register-write path cb_mark_range
+    // does not cover would show as a draw with the previous draw's constants).
+    static const bool cbd = [] { const char* e = getenv("LSWTCS_CBDIRTY"); return !(e && e[0] == '0'); }();
+    put_float(1, d.vs_float, d.vs_float_count, &g_xe_regs[0x4400], r.cb_vsf_size, r.cb_vsf_off, cbd && !(g_cb_dirty & 0x11u));   // SHADER_CONSTANT_256_X
+    put_float(2, d.ps_float, d.ps_float_count, nullptr, r.cb_psf_size, r.cb_psf_off, cbd && !(g_cb_dirty & 0x22u));
+    put_cb(3, d.bool_loop, 40 * 4, r.cb_bool_off, cbd && !(g_cb_dirty & 8u));
+    put_cb(4, d.fetch, 192 * 4, r.cb_fetch_off, cbd && !(g_cb_dirty & 4u));
+    g_cb_dirty = 0;   // everything below this draw's registers is in the frame now
     static uint64_t rp_hit[5], rp_vsf_bytes = 0, rp_vsf_big = 0;
     if (recprof) {
         const uint64_t t = gp_now(); rp_consts += t - rp0; rp0 = t;
@@ -4503,6 +4910,7 @@ static void pm4_extract_ib(uint32_t phys_addr, uint32_t dword_count, int depth) 
     if (ibmask) phys_addr &= 0x1FFFFFFFu;
     uint32_t guest_base = phys_addr + 0x80000000u;
     if (guest_base < 0x80000000u || guest_base >= 0xA0000000u) { reject(2); return; }
+    ++g_gpuprof[GP_N_IB]; g_gpuprof[GP_IB_DWORDS] += dword_count; if (g_tskip_repeat) ++g_gpuprof[GP_N_IB_REPEAT];
     // One host pointer per IB instead of a fold + host translation per dword (the walk re-reads the same
     // IBs ~75 times a frame for predicated tiling; per-dword ppc_fold/lsw_host/ib_read were ~25% of the
     // GPU-command thread's walker samples, 2026-10-08). [0x80000000, 0xA0000000) folds to itself, so an
@@ -4540,6 +4948,7 @@ static void pm4_extract_ib(uint32_t phys_addr, uint32_t dword_count, int depth) 
                 // pm4_reg_side_effect: 0x578-0x57F). Same result as the loop below, ~1/3 of the walker's samples.
                 const uint32_t* src = ib_host + pos + 1;
                 for (uint32_t i = 0; i < n; i++) g_xe_regs[reg + i] = __builtin_bswap32(src[i]);
+                cb_mark_range(reg, n);
                 if (g_cw_on && reg < 0x4400 && reg + n > 0x4000)
                     for (uint32_t r = std::max(reg, 0x4000u); r < std::min(reg + n, 0x4400u); ++r)
                         cw_note(r, 0x100, phys_addr + (pos + 1 + (r - reg)) * 4, reg, n, pos);
@@ -4552,7 +4961,7 @@ static void pm4_extract_ib(uint32_t phys_addr, uint32_t dword_count, int depth) 
             } else
             for (uint32_t i = 0; i < cnt && pos + 1 + i < dword_count; i++) {
                 uint32_t r = one_reg ? reg : reg + i;
-                if (r < 0x6000) { uint32_t v = ib_rd(pos + 1 + i); g_xe_regs[r] = v; regset_note(r, v); pm4_reg_side_effect(r, v); cw_note(r, 0, 0, r, 1, pos); }
+                if (r < 0x6000) { uint32_t v = ib_rd(pos + 1 + i); g_xe_regs[r] = v; cb_mark_range(r, 1); regset_note(r, v); pm4_reg_side_effect(r, v); cw_note(r, 0, 0, r, 1, pos); }
             }
             if (reg < 0x4800 && reg + cnt > 0x4000 && LSW_ENV_SET("LSWTCS_XVS")) {
                 static int m = 0;
@@ -4654,7 +5063,8 @@ static void pm4_extract_ib(uint32_t phys_addr, uint32_t dword_count, int depth) 
                           return ((bits >> (wi & 7)) & 1) != 0;
                       };
                       int it = 0;
-                      if (!match(value())) { WalkNeedsTurn nt; while (!match(value()) && it < 4000) { sched_yield_turn(); ++it; } }
+                      if (!match(value())) { if (t_cp_thread) { while (!match(value()) && it < 4000) { walk_pause_for_guest(); ++it; } }
+                                             else { WalkNeedsTurn nt; while (!match(value()) && it < 4000) { sched_yield_turn(); ++it; } } }
                       static uint64_t nw = 0, nfail = 0; ++nw;
                       bool ok = match(value()); if (!ok) ++nfail;
                       if (nw <= 12 || (it && nw <= 200) || (!ok && nfail <= 20) || (nw % 50000) == 0)
@@ -4684,6 +5094,7 @@ static void pm4_extract_ib(uint32_t phys_addr, uint32_t dword_count, int depth) 
                 uint32_t coff  = d1 & 0x7FF;
                 uint32_t base  = (ctype==0)?0x4000 : (ctype==1)?0x4800 :
                                  (ctype==2)?0x4900 : (ctype==3)?0x4908 : (ctype==4)?0x2000 : 0;
+                if (base) cb_mark_range(base + coff, body - 1);
                 if (base) for (uint32_t i = 0; i < body - 1 && pos + 2 + i < dword_count; i++)
                     if (base + coff + i < 0x6000) { uint32_t v = ib_rd(pos + 2 + i); g_xe_regs[base + coff + i] = v; regset_note(base + coff + i, v);
                         cw_note(base + coff + i, 0x2D, 0, coff, body - 1, pos); }
@@ -4706,7 +5117,7 @@ static void pm4_extract_ib(uint32_t phys_addr, uint32_t dword_count, int depth) 
                             uint32_t r = rbase + index + i;
                             if (r >= 0x6000) break;
                             uint32_t v = ib_read(src, i);
-                            g_xe_regs[r] = v; regset_note(r, v);
+                            g_xe_regs[r] = v; cb_mark_range(r, 1); regset_note(r, v);
                             cw_note(r, 0x2F, src + i * 4, index, size, pos);
                         }
                     }
@@ -4726,7 +5137,7 @@ static void pm4_extract_ib(uint32_t phys_addr, uint32_t dword_count, int depth) 
                 uint32_t index = ib_rd(pos + 1) & 0xFFFFu;   // absolute register index
                 for (uint32_t i = 0; i + 1 < body && pos + 2 + i < dword_count; ++i) {
                     uint32_t r = index + i; if (r >= 0x6000) break;
-                    uint32_t v = ib_rd(pos + 2 + i); g_xe_regs[r] = v; regset_note(r, v); cw_note(r, op, 0, index, body - 1, pos);
+                    uint32_t v = ib_rd(pos + 2 + i); g_xe_regs[r] = v; cb_mark_range(r, 1); regset_note(r, v); cw_note(r, op, 0, index, body - 1, pos);
                 }
             } else if (op == 0x27 && body >= 2) {          // IM_LOAD (microcode by addr)
                 g_imload27++;
@@ -4740,8 +5151,8 @@ static void pm4_extract_ib(uint32_t phys_addr, uint32_t dword_count, int depth) 
                 { static uint32_t nst = 0; uint32_t start = d2 >> 16;   // DIAG: instruction-memory start offset
                   if (start && nst < 60) { ++nst; printf("[IMSTART] IM_LOAD %s addr=0x%08X start=%u size=%u SQ_PROGRAM_CNTL=%08X SQ_VS_PROGRAM=%08X SQ_PS_PROGRAM=%08X\n",
                       stype ? "PS" : "VS", gaddr, start, ssize, g_xe_regs[0x2180], g_xe_regs[0x21F7], g_xe_regs[0x21F6]); fflush(stdout); } }
-                if (stype == 0) { g_vs_addr = gaddr; g_vs_size = ssize; imlog_vs("IM_LOAD", gaddr, ssize); ucw_add(gaddr, ssize); }
-                else            { g_ps_addr = gaddr; g_ps_size = ssize; if (g_imlog_left > 0) { printf("[IMLOG] IM_LOAD PS addr=0x%08X size=%u\n", gaddr, ssize); fflush(stdout); } }
+                if (stype == 0) { g_vs_addr = gaddr; g_vs_size = ssize; g_cb_dirty |= 16u; imlog_vs("IM_LOAD", gaddr, ssize); ucw_add(gaddr, ssize); }
+                else            { g_ps_addr = gaddr; g_ps_size = ssize; g_cb_dirty |= 32u; if (g_imlog_left > 0) { printf("[IMLOG] IM_LOAD PS addr=0x%08X size=%u\n", gaddr, ssize); fflush(stdout); } }
                 // DIAG (LSWTCS_UCODELOG=1; was always on, and its byte-wise hash of every VS load was the
                 // hottest line of the walk): the same VS address loaded with different microcode
                 // (runtime shader patching, e.g. vfetch stride) -> [UCODE] line.
@@ -4769,8 +5180,8 @@ static void pm4_extract_ib(uint32_t phys_addr, uint32_t dword_count, int depth) 
                 { static uint32_t nst = 0; uint32_t start = d2 >> 16;   // DIAG: instruction-memory start offset
                   if (start && nst < 60) { ++nst; printf("[IMSTART] IM_LOAD_IMMEDIATE %s start=%u size=%u SQ_VS_PROGRAM=%08X SQ_PS_PROGRAM=%08X\n",
                       stype ? "PS" : "VS", start, ssize, g_xe_regs[0x21F7], g_xe_regs[0x21F6]); fflush(stdout); } }
-                if (stype == 0) { g_vs_addr = gaddr; g_vs_size = ssize; imlog_vs("IM_LOAD_IMM", gaddr, ssize); }
-                else            { g_ps_addr = gaddr; g_ps_size = ssize; if (g_imlog_left > 0) { printf("[IMLOG] IM_LOAD_IMM PS addr=0x%08X size=%u\n", gaddr, ssize); fflush(stdout); } }
+                if (stype == 0) { g_vs_addr = gaddr; g_vs_size = ssize; g_cb_dirty |= 16u; imlog_vs("IM_LOAD_IMM", gaddr, ssize); }
+                else            { g_ps_addr = gaddr; g_ps_size = ssize; g_cb_dirty |= 32u; if (g_imlog_left > 0) { printf("[IMLOG] IM_LOAD_IMM PS addr=0x%08X size=%u\n", gaddr, ssize); fflush(stdout); } }
             } else if (op == 0x21 && body >= 3) {            // REG_RMW (NOT a draw)
                 // Register read-modify-write. Xenia semantics: reg = rmw_info & 0x1FFF;
                 // value = regfile[reg]; if(bit31) value &= regfile[and_mask&0x1FFF] else value &= and_mask;
@@ -4782,7 +5193,7 @@ static void pm4_extract_ib(uint32_t phys_addr, uint32_t dword_count, int depth) 
                 uint32_t v = g_xe_regs[reg];
                 v &= (rmw_info & 0x80000000u) ? g_xe_regs[and_mask & 0x1FFF] : and_mask;
                 v |= (rmw_info & 0x40000000u) ? g_xe_regs[or_mask & 0x1FFF]  : or_mask;
-                g_xe_regs[reg] = v;
+                g_xe_regs[reg] = v; cb_mark_range(reg, 1);
                 regset_note(reg, v);
             } else if (op == 0x22 || op == 0x36) {           // DRAW_INDX / DRAW_INDX_2
                 g_draw_total++;
@@ -5041,8 +5452,9 @@ static void pm4_fire_interrupt(uint32_t cpu_mask) {
         uint8_t saved = (pcr >= 0x80000000u) ? PPC_LOAD_U8(pcr + 268) : 0;
         if (pcr >= 0x80000000u) PPC_STORE_U8(pcr + 268, (uint8_t)n);
         uint64_t gp0 = gp_now();
+        cpev('I', cpu_mask, n, g_sched_id);
         fn(icb, g_base);
-        g_gpuprof[GP_IRQ] += gp_now() - gp0;
+        g_gpuprof[GP_IRQ] += gp_now() - gp0; ++g_gpuprof[GP_N_IRQ];
         gpu_shm_new_epoch(1);
         if (pcr >= 0x80000000u) PPC_STORE_U8(pcr + 268, saved);
     }
@@ -5164,8 +5576,8 @@ static void pm4_process_ring(uint32_t wptr_dwords) {
                 // Packet: header | initiator | write_addr | write_val
                 uint32_t write_addr = rb_read((pos + 2) % rb_dwords);
                 uint32_t write_val  = rb_read((pos + 3) % rb_dwords);
-                if (write_addr >= 0x80000000u && write_addr < 0xA0000000u) {
-                    pm4_store32(write_addr, write_val);
+                if (pm4_write_addr_ok(write_addr)) {
+                    pm4_store32(pm4_write_ga(write_addr), write_val);
                     if (s_ev_logged < 32) {
                         uint32_t ev = rb_read((pos + 1) % rb_dwords) & 0x3F;
                         dbg_ram("[PM4] EVENT_WRITE ev=%u [0x%08X]=0x%08X\n",
@@ -5179,8 +5591,8 @@ static void pm4_process_ring(uint32_t wptr_dwords) {
                 // PM4_EVENT_WRITE_SHD — VS|PS done fence: header|initiator|addr|val
                 uint32_t write_addr = rb_read((pos + 2) % rb_dwords);
                 uint32_t write_val  = rb_read((pos + 3) % rb_dwords);
-                if (write_addr >= 0x80000000u && write_addr < 0xA0000000u) {
-                    pm4_store32(write_addr, write_val);
+                if (pm4_write_addr_ok(write_addr)) {
+                    pm4_store32(pm4_write_ga(write_addr), write_val);
                     if (s_ev_logged < 32) {
                         dbg_ram("[PM4] EVENT_WRITE_SHD [0x%08X]=0x%08X\n",
                                write_addr, write_val);
@@ -5193,7 +5605,8 @@ static void pm4_process_ring(uint32_t wptr_dwords) {
                 // header | write_addr(bits[1:0]=endian) | data[0..N-1]
                 uint32_t write_addr = rb_read((pos + 1) % rb_dwords) & ~3u;
                 uint32_t data_cnt   = body - 1;
-                if (write_addr >= 0x80000000u && write_addr < 0xA0000000u) {
+                if (pm4_write_addr_ok(write_addr)) {
+                    write_addr = pm4_write_ga(write_addr);
                     for (uint32_t i = 0; i < data_cnt; i++) {
                         uint32_t val = rb_read((pos + 2 + i) % rb_dwords);
                         pm4_store32(write_addr + i * 4, val);
@@ -5319,6 +5732,7 @@ static void pm4_process_ring_flat() { pm4_process_ring_flat_impl(true); }
 static void pm4_walk_now(void* ctxp) {
     static int on = -1; if (on < 0) { const char* e = getenv("LSWTCS_REALGET"); on = (e && e[0] == '0') ? 0 : 1; }
     if (on) walk_wait_other();
+    if (on && cp_active() && g_rb_base && g_rb_size) { cp_kick_and_wait(); return; }
     if (!on || g_pm4_walking || !g_rb_base || !g_rb_size || !ctxp) return;
     PPCContext* saved = g_interrupt_ctx;
     if (!g_interrupt_ctx) g_interrupt_ctx = static_cast<PPCContext*>(ctxp);
@@ -5341,6 +5755,7 @@ static void pm4_process_ring_flat_impl(bool allow_drain) {
         gpu_shm_new_epoch(0);
         g_pm4_walking = true;
         uint32_t w = PPC_LOAD_U32(0x7FC80714u) % rbd;
+        std::atomic_thread_fence(std::memory_order_acquire);   // CP thread: the ring contents behind a kick from core 0
         uint32_t pos = g_rb_rptr_dwords % rbd, steps = 0, ibs = 0, ints = 0;
         for (int pass = 0; pass < 64; ++pass) {
         // Tile-list drain rounds (TILEDRAIN=1): after catching up, let the D3D tile worker interpret
@@ -5351,7 +5766,7 @@ static void pm4_process_ring_flat_impl(bool allow_drain) {
             g_pm4_walking = false;
             int spins = 0;
             g_gpuprof[GP_WALK] += gp_now() - gp_walk0;
-            while (pm4_tile_backlog() && spins < 20000) { sched_yield_turn(); ++spins; }
+            while (pm4_tile_backlog() && spins < 20000) { walk_pause_for_guest(); ++spins; }
             gp_walk0 = gp_now();
             gpu_shm_new_epoch(2);
             g_pm4_walking = true;
@@ -5359,16 +5774,17 @@ static void pm4_process_ring_flat_impl(bool allow_drain) {
             static uint64_t nd = 0; if (++nd <= 12 || (nd % 1000) == 0 || pm4_tile_backlog())
                 { static int nl = 0; if (nl++ < 200) dbg_ram("[TILEDRAIN] round #%llu yields=%d left=%u\n", (unsigned long long)nd, spins, pm4_tile_backlog()); }
             uint32_t w2 = PPC_LOAD_U32(0x7FC80714u) % rbd;
+            std::atomic_thread_fence(std::memory_order_acquire);
             if (w2 == pos) continue;
             w = w2;
         }
-        else if (pass) { uint32_t w2 = PPC_LOAD_U32(0x7FC80714u) % rbd; if (w2 == w || pos != w) break; w = w2; }
+        else if (pass) { uint32_t w2 = PPC_LOAD_U32(0x7FC80714u) % rbd; std::atomic_thread_fence(std::memory_order_acquire); if (w2 == w || pos != w) break; w = w2; }
         while (pos != w && steps < rbd) {
             uint32_t hdr = rb_read(pos), type = hdr >> 30, adv = 1;
             if (type == 0) {
                 uint32_t cnt = ((hdr >> 16) & 0x3FFF) + 1, reg = hdr & 0x7FFF; bool one = (hdr >> 15) & 1u;
                 for (uint32_t i = 0; i < cnt; ++i) { uint32_t r = one ? reg : reg + i, v = rb_read(pos + 1 + i);
-                    if (r < 0x6000) { g_xe_regs[r] = v; pm4_reg_side_effect(r, v); } }
+                    if (r < 0x6000) { g_xe_regs[r] = v; cb_mark_range(r, 1); pm4_reg_side_effect(r, v); } }
                 adv = 1 + cnt;
             } else if (type == 1) {
                 uint32_t r1 = hdr & 0x7FF, r2 = (hdr >> 11) & 0x7FF, d1 = rb_read(pos + 1), d2 = rb_read(pos + 2);
@@ -5393,7 +5809,7 @@ static void pm4_process_ring_flat_impl(bool allow_drain) {
                 } else if (op == 0x54 && body >= 1) { pm4_fire_interrupt(rb_read(pos + 1)); ints++; }
                 else if ((op == 0x46 || op == 0x58) && body >= 3 && g_pm4_exec_ibs) {
                     uint32_t wa = rb_read(pos + 2), wv = rb_read(pos + 3);
-                    if (wa >= 0x80000000u && wa < 0xA0000000u) pm4_store32(wa, wv);
+                    if (pm4_write_addr_ok(wa)) pm4_store32(pm4_write_ga(wa), wv);
                 }
             }
             pos = (pos + adv) % rbd; steps += adv;
@@ -5443,7 +5859,7 @@ static void pm4_process_ring_flat_impl(bool allow_drain) {
             } else if ((op == 0x46 || op == 0x58) && body >= 3 && g_pm4_exec_ibs) {
                 uint32_t wa = rb_read((pos + 2) % rbd);
                 uint32_t wv = rb_read((pos + 3) % rbd);
-                if (wa >= 0x80000000u && wa < 0xA0000000u) { pm4_store32(wa, wv); fences++; }
+                if (pm4_write_addr_ok(wa)) { pm4_store32(pm4_write_ga(wa), wv); fences++; }
             } else if (op == 0x54 && body >= 1) {                  // INTERRUPT
                 pm4_fire_interrupt(rb_read((pos + 1) % rbd));
             }
@@ -5533,6 +5949,188 @@ extern "C" void lsw_ft_ring_dump() {
     printf("[FTRING] last %llu swaps up to #%llu, game frame time ms / real ms (oldest first):", (unsigned long long)k, (unsigned long long)n);
     for (uint64_t i = n - k; i < n; ++i) printf("%s%.0f/%.0f", (i - (n - k)) % 12 ? " " : "\n[FTRING]  ", g_ft_ring[i % 120] * 1000.0f, g_ft_ring_real[i % 120] * 1000.0f);
     printf("\n");
+    fflush(stdout);
+}
+
+// ── CP thread (see the declaration block after walk_wait_other) ─────────────────────────────────────────────────────
+static uint64_t lsw_turnwait_now() { return gp_now(); }
+uint64_t lsw_cpev_now() { return gp_now(); }
+int lsw_cpev_tid() { return g_sched_id; }
+static void lsw_turnwait_add(uint64_t ns) { g_gpuprof[GP_CPTURN] += ns; }
+static bool cpthread_on() { static const bool on = [] { const char* e = getenv("LSWTCS_CPTHREAD"); return e && e[0] == '1'; }(); return on; }
+extern "C" __attribute__((weak)) void lsw_cp_thread_setup() {}   // Switch: core 2, priority below the glthread worker
+static std::mutex g_cp_mtx;
+static std::condition_variable g_cp_cv_req, g_cp_cv_done;
+static uint64_t g_cp_req = 0, g_cp_done = 0;   // guarded by g_cp_mtx: requests from guest threads, walks completed
+static std::atomic<bool> g_cp_started{false};
+static int g_cp_sched_id = -1;
+static PPCContext g_cp_ctx;                     // the graphics interrupt callback runs on this (CP stack + PCR)
+static uint64_t g_cp_walks = 0, g_cp_waits = 0, g_cp_wait_ns = 0;   // DIAG ([CP] every 600 waits)
+static bool cp_active() { return g_cp_started.load(std::memory_order_acquire); }
+// Inside the walk on the CP thread: let the guest (on core 0) make progress instead of handing the turn around.
+static void walk_pause_for_guest() {
+    if (t_cp_thread) std::this_thread::sleep_for(std::chrono::microseconds(50));
+    else sched_yield_turn();
+}
+static void cp_thread_main(uint32_t sp, uint32_t pcr, uint32_t toc) {
+    t_cp_thread = true;
+    g_sched_id = g_cp_sched_id;
+    sched_register(g_cp_sched_id);          // joins the rotation (takes the turn once) ...
+    lsw_cp_thread_setup();
+    sched_leave_turn(g_cp_sched_id);        // ... and leaves it: the walk runs without the turn
+    t_walk_off = true;                      // WalkNeedsTurn (guest callbacks inside the walk) takes the turn and gives it back
+    g_cp_ctx = PPCContext{};
+    g_cp_ctx.r1.u32 = sp; g_cp_ctx.r13.u32 = pcr; g_cp_ctx.fpscr.csr = 0x1F80u;
+#ifndef PPC_CONFIG_NON_ARGUMENT_AS_LOCAL
+    g_cp_ctx.r2.u32 = toc;
+#else
+    (void)toc;
+#endif
+    g_interrupt_ctx = &g_cp_ctx;
+    dbg_ram("[CP] thread running: scheduler id %d, stack 0x%08X, pcr 0x%08X\n", g_cp_sched_id, sp, pcr);
+    uint32_t last_w = ~0u;
+    for (;;) {
+        uint64_t req;
+        {   // a request, or once a millisecond to look at the write pointer (the kick is a plain store, no hook)
+            std::unique_lock<std::mutex> lk(g_cp_mtx);
+            g_cp_cv_req.wait_for(lk, std::chrono::microseconds(250), [] { return g_cp_req != g_cp_done; });
+            req = g_cp_req;
+        }
+        if (g_rb_base && g_rb_size) {
+            uint8_t* base = g_base;
+            const uint32_t w = PPC_LOAD_U32(0x7FC80714u);
+            if (w != last_w) cpev('K', w, g_rb_rptr_dwords, g_cp_sched_id);
+            if (w != last_w || req != g_cp_done) {
+                cpev('B', g_rb_rptr_dwords, w, g_cp_sched_id);
+                g_cp_state.store(1, std::memory_order_relaxed);
+                pm4_process_ring_flat_impl(false);   // no drain rounds: the next poll walks what the tile worker kicks
+                g_cp_state.store(0, std::memory_order_relaxed);
+                last_w = PPC_LOAD_U32(0x7FC80714u);
+                cpev('E', g_rb_rptr_dwords, last_w, g_cp_sched_id);
+                ++g_cp_walks;
+                if (g_rb_rptr_writeback) {   // ring GET for the guest's ring-space check: a physical address (0x0100003C = mirror+60)
+                    // Xenia: the value is the read pointer in dwords (block_log2 is only how often it is written);
+                    // sub_822AD778 compares it with its dword window directly.
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    PPC_STORE_U32(0x80000000u | (g_rb_rptr_writeback & 0x1FFFFFFFu), g_rb_rptr_dwords % (g_rb_size >> 2));
+                }
+            }
+        }
+        { std::lock_guard<std::mutex> lk(g_cp_mtx); g_cp_done = req; }
+        g_cp_cv_done.notify_all();
+    }
+}
+extern "C" int lsw_cp_state() { return g_cp_state.load(std::memory_order_relaxed); }   // [HANG] / stat: 0 idle 1 walking 2 present wait 3 turn wait
+static void cp_kick() {
+    { std::lock_guard<std::mutex> lk(g_cp_mtx); ++g_cp_req; }
+    g_cp_cv_req.notify_one();
+}
+// Guest thread: everything kicked before this call is walked before it returns; waits off the rotation.
+static void cp_kick_and_wait() {
+    if (t_cp_thread) return;   // a fence wait inside a guest callback of the walk: caught up by definition
+    uint64_t my;
+    { std::lock_guard<std::mutex> lk(g_cp_mtx); my = ++g_cp_req; }
+    g_cp_cv_req.notify_one();
+    const uint64_t t0 = gp_now();
+    {
+        GilYield y;
+        std::unique_lock<std::mutex> lk(g_cp_mtx);
+        g_cp_cv_done.wait(lk, [my] { return g_cp_done >= my; });
+    }
+    g_cp_wait_ns += gp_now() - t0;
+    g_gpuprof[GP_CPWAIT] += gp_now() - t0; ++g_gpuprof[GP_N_CPWAIT];
+    if ((++g_cp_waits % 600) == 0) {
+        char mh[200]; int k = 0;
+        for (int i = 0; i < 16 && k < 180; ++i) if (g_cp_mirror_hits[i]) k += snprintf(mh + k, sizeof mh - k, " +%d:%llu", i * 4, (unsigned long long)g_cp_mirror_hits[i]);
+        dbg_ram("[CP] %llu waits, %.2f ms each on average, %llu walks | hooks calls/free/forced: fence %llu/%llu/%llu ring-wrap %llu/%llu/%llu phase %llu/%llu/%llu | mirror 0x%08X writes%s\n",
+                (unsigned long long)g_cp_waits, g_cp_wait_ns / 1e6 / 600.0, (unsigned long long)g_cp_walks,
+                (unsigned long long)g_cp_hook_calls[0], (unsigned long long)g_cp_hook_free[0], (unsigned long long)g_cp_hook_forced[0],
+                (unsigned long long)g_cp_hook_calls[1], (unsigned long long)g_cp_hook_free[1], (unsigned long long)g_cp_hook_forced[1],
+                (unsigned long long)g_cp_hook_calls[2], (unsigned long long)g_cp_hook_free[2], (unsigned long long)g_cp_hook_forced[2],
+                g_cp_mirror, k ? mh : " none");
+        dbg_ram("[CP] ring GET write-back 0x%08X = %u dwords (ring %u dwords), walk at %u, wptr %u | fence lag (put-fence) of waits: 0:%llu 1:%llu 2:%llu 3:%llu 4:%llu 5:%llu 6:%llu 7+:%llu\n", g_rb_rptr_writeback,
+                g_rb_rptr_writeback ? PPC_LOAD_U32(0x80000000u | (g_rb_rptr_writeback & 0x1FFFFFFFu)) : 0u, g_rb_size >> 2,
+                g_rb_rptr_dwords, PPC_LOAD_U32(0x7FC80714u), (unsigned long long)g_cp_fence_lag[0], (unsigned long long)g_cp_fence_lag[1],
+                (unsigned long long)g_cp_fence_lag[2], (unsigned long long)g_cp_fence_lag[3], (unsigned long long)g_cp_fence_lag[4],
+                (unsigned long long)g_cp_fence_lag[5], (unsigned long long)g_cp_fence_lag[6], (unsigned long long)g_cp_fence_lag[7]);
+        g_cp_wait_ns = 0;
+    }
+}
+// Guest thread waiting for a GPU word (fence, phase, ring GET): kick the CP thread and poll the condition off the
+// rotation every 50 us; true as soon as it holds. False once a whole walk round that started after the kick has
+// completed without it (the word is not in the stream: the caller falls back to the old model), or after 100 ms.
+static bool cp_wait_until(bool (*pred)(void*), void* arg) {
+    if (t_cp_thread) return pred(arg);
+    uint64_t my;
+    { std::lock_guard<std::mutex> lk(g_cp_mtx); my = ++g_cp_req; }
+    g_cp_cv_req.notify_one();
+    const uint64_t t0 = gp_now();
+    bool ok = false;
+    {
+        GilYield y;
+        for (;;) {
+            if (pred(arg)) { ok = true; break; }
+            uint64_t done; { std::lock_guard<std::mutex> lk(g_cp_mtx); done = g_cp_done; }
+            if (done >= my) { ok = pred(arg); break; }
+            // No short timeout: while the CP thread is blocked (the render thread in a 5 s resolve dump, a shader
+            // build, a GPU stall) the guest must keep waiting, as it did with the synchronous walk. A 100 ms cap here
+            // (until build41) let the game run on "caught up" lies for the whole stall and left it swapping empty
+            // frames for good afterwards (console 2026-12-21: ring at wptr, no kicks, 60 VdSwaps/s, picture frozen).
+            // 10 s is only a deadlock tell-tale: logged, then the old store as before.
+            if (gp_now() - t0 > 10000000000ull) {
+                static int nl = 0; if (nl++ < 20) dbg_ram("[CP] guest wait gave up after 10 s (CP state %d, walks %llu)\n", g_cp_state.load(), (unsigned long long)g_cp_walks);
+                ok = pred(arg); break;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+    }
+    g_cp_wait_ns += gp_now() - t0;
+    g_gpuprof[GP_CPWAIT] += gp_now() - t0; ++g_gpuprof[GP_N_CPWAIT];
+    if ((++g_cp_waits % 600) == 0) {
+        char mh[200]; int k = 0;
+        for (int i = 0; i < 16 && k < 180; ++i) if (g_cp_mirror_hits[i]) k += snprintf(mh + k, sizeof mh - k, " +%d:%llu", i * 4, (unsigned long long)g_cp_mirror_hits[i]);
+        dbg_ram("[CP] %llu waits, %.2f ms each on average, %llu walks | hooks calls/free/forced: fence %llu/%llu/%llu ring-wrap %llu/%llu/%llu phase %llu/%llu/%llu | mirror 0x%08X writes%s\n",
+                (unsigned long long)g_cp_waits, g_cp_wait_ns / 1e6 / 600.0, (unsigned long long)g_cp_walks,
+                (unsigned long long)g_cp_hook_calls[0], (unsigned long long)g_cp_hook_free[0], (unsigned long long)g_cp_hook_forced[0],
+                (unsigned long long)g_cp_hook_calls[1], (unsigned long long)g_cp_hook_free[1], (unsigned long long)g_cp_hook_forced[1],
+                (unsigned long long)g_cp_hook_calls[2], (unsigned long long)g_cp_hook_free[2], (unsigned long long)g_cp_hook_forced[2],
+                g_cp_mirror, k ? mh : " none");
+        dbg_ram("[CP] ring GET write-back 0x%08X = %u dwords (ring %u dwords), walk at %u, wptr %u | fence lag (put-fence) of waits: 0:%llu 1:%llu 2:%llu 3:%llu 4:%llu 5:%llu 6:%llu 7+:%llu\n", g_rb_rptr_writeback,
+                g_rb_rptr_writeback ? PPC_LOAD_U32(0x80000000u | (g_rb_rptr_writeback & 0x1FFFFFFFu)) : 0u, g_rb_size >> 2,
+                g_rb_rptr_dwords, PPC_LOAD_U32(0x7FC80714u), (unsigned long long)g_cp_fence_lag[0], (unsigned long long)g_cp_fence_lag[1],
+                (unsigned long long)g_cp_fence_lag[2], (unsigned long long)g_cp_fence_lag[3], (unsigned long long)g_cp_fence_lag[4],
+                (unsigned long long)g_cp_fence_lag[5], (unsigned long long)g_cp_fence_lag[6], (unsigned long long)g_cp_fence_lag[7]);
+        { char cb[400]; int k = 0;
+          for (int i = 0; i < g_fence_caller_n && k < 360; ++i)
+              k += snprintf(cb + k, sizeof cb - k, " lr %08X: %llu waits, %llu unsatisfied, %llu skipped;", g_fence_callers[i].lr,
+                            (unsigned long long)g_fence_callers[i].waits, (unsigned long long)g_fence_callers[i].forced, (unsigned long long)g_fence_callers[i].skipped);
+          dbg_ram("[CP] fence hook callers:%s\n", k ? cb : " none"); }
+        g_cp_wait_ns = 0;
+    }
+    return ok;
+}
+// First VdSwap (a guest thread holding the turn): guest stack + PCR for the callbacks, a scheduler slot, the thread.
+static void cp_start(uint32_t toc) {
+    static bool tried = false;
+    if (tried || !cpthread_on() || !gil_on()) return;
+    tried = true;
+    if (!lsw_present_post_async()) { printf("[CP] no asynchronous present on this platform: the walk stays on the guest threads\n"); fflush(stdout); return; }
+    uint8_t* base = g_base;
+    const uint32_t gs = 0x10000, stack = g_phys_alloc(gs);
+    const uint32_t sp = stack ? ((stack + gs - 0x100u) & ~0xFu) : 0u;
+    const uint32_t pcr = g_phys_alloc(0x1000);
+    if (!sp || !pcr) { printf("[CP] no guest memory for the CP thread: the walk stays on the guest threads\n"); fflush(stdout); return; }
+    memset(lsw_host(pcr), 0, 0x1000);
+    PPC_STORE_U8(pcr + 268, 0);
+    PPC_STORE_U32(pcr + 256, pcr + 0x200);
+    PPC_STORE_U32(pcr + 0x200 + 88, (uint32_t)(lswtcs_now_ms() * 10000ULL));
+    lswtcs_register_kprcb(pcr + 0x200);
+    g_cp_sched_id = g_sched_next_id++;
+    g_sampleprof_extra = g_cp_sched_id;
+    std::thread(cp_thread_main, sp, pcr, toc).detach();
+    sched_add_slot(g_cp_sched_id);
+    g_cp_started.store(true, std::memory_order_release);
+    printf("[CP] command-processor thread started (LSWTCS_CPTHREAD=1): scheduler id %d; ring walk and draw record off the guest threads\n", g_cp_sched_id);
     fflush(stdout);
 }
 
@@ -5839,9 +6437,31 @@ PPC_FUNC(__imp__VdSwap) {
     const bool swap_synced = g_geom_swapsync == 1 && g_geom_swaps > 0;
     if (!swap_synced) geom_reset_build();   // GEOM: per-VdSwap window (fallback mode only)
     if (g_rb_base && g_rb_size) {
-        g_interrupt_ctx = &ctx;
-        pm4_process_ring_flat();   // self-paces off the ring NOP frontier; fills g_geom_verts
-        g_interrupt_ctx = nullptr;
+#ifndef PPC_CONFIG_NON_ARGUMENT_AS_LOCAL
+        cp_start(ctx.r2.u32);
+#else
+        cp_start(0u);
+#endif
+        if (cp_active()) {
+            t_vdswap_ns = lsw_cpev_now();
+            cpev('V', count, PPC_LOAD_U32(0x7FC80714u), g_sched_id);
+            cp_kick();   // LSWTCS_CPTHREAD=1: the CP thread walks and presents at the SWAP packet; no wait here
+            if (!g_cpev_on.load() && LSW_TRIGGER_DUE() && GetFileAttributesA("cptrace") != INVALID_FILE_ATTRIBUTES) {
+                DeleteFileA("cptrace"); g_cpev_n.store(0); g_cpev_t0 = gp_now(); g_cpev_on.store(true);
+                printf("[CPTRACE] recording\n"); fflush(stdout);
+            } else if (g_cpev_on.load() && gp_now() - g_cpev_t0 > 60000000ull) {
+                g_cpev_on.store(false);
+                const uint32_t n = std::min<uint32_t>(g_cpev_n.load(), 4096u);
+                for (uint32_t i = 0; i < n; ++i)
+                    dbg_ram("[CPTRACE] %8.3f ms  %c  tid %u  %u %u\n", (g_cpev[i].t - g_cpev_t0) / 1e6, g_cpev[i].k, g_cpev[i].tid, g_cpev[i].a, g_cpev[i].b);
+                dbg_ram("[CPTRACE] %u events\n", n);
+            }
+        }
+        else {
+            g_interrupt_ctx = &ctx;
+            pm4_process_ring_flat();   // self-paces off the ring NOP frontier; fills g_geom_verts
+            g_interrupt_ctx = nullptr;
+        }
     }
     // GEOM: snapshot for the present replay. The per-VdSwap ring walk only sometimes
     // overlaps a frame's draw IBs (draw submission isn't synced to VdSwap), so most frames
@@ -5923,7 +6543,7 @@ PPC_FUNC(__imp__VdSwap) {
 
     // Simulate GPU read-pointer writeback (Xenia: RPTR = read_ptr_dwords >> block_log2).
     // Write the end of our written region so the game sees the ring buffer as consumed.
-    if (g_rb_rptr_writeback && g_rb_base) {
+    if (g_rb_rptr_writeback && g_rb_base && !cp_active()) {   // CP thread: written after each of its walks instead
         uint32_t end_dword = (buffer_ptr + 64*4 - g_rb_base) / 4;
         uint32_t rptr_val  = end_dword >> g_rb_rptr_block_log2;
         PPC_STORE_U32(g_rb_rptr_writeback, rptr_val);
@@ -5934,7 +6554,8 @@ PPC_FUNC(__imp__VdSwap) {
     uint32_t aligned_pitch = (row_pitch + 255u) & ~255u;
     if (count == 47 || count == 48) { dbg_ram("[VdSwap#%d] entering gpu_d3d12_present phys=0x%X pitch=%u %ux%u\n", count, frontbuffer_phys, aligned_pitch, width, height); }
     auto _prof_t2 = std::chrono::high_resolution_clock::now();
-    gpu_d3d12_present(g_base, frontbuffer_phys, aligned_pitch, width, height);
+    if (cp_active()) gpu_d3d12_poll();   // the CP thread presents at the SWAP packet; HOME / exit requests still polled here
+    else gpu_d3d12_present(g_base, frontbuffer_phys, aligned_pitch, width, height);
     if (count == 47 || count == 48) { dbg_ram("[VdSwap#%d] gpu_d3d12_present returned\n", count); }
     {   // PROFILE: accumulate per-phase runtime cost, report every 60 presents
         auto _prof_t3 = std::chrono::high_resolution_clock::now();
@@ -5951,17 +6572,21 @@ PPC_FUNC(__imp__VdSwap) {
             for (int i = 0; i < GP_COUNT; ++i) { gp[i] = g_gpuprof[i] - gp_last[i]; gp_last[i] = g_gpuprof[i]; }
             double wall = gp_t_last ? (t - gp_t_last) / 1e6 / 60.0 : 0; gp_t_last = t;
             auto ms = [](uint64_t ns) { return ns / 1e6 / 60.0; };
-            dbg_ram("[GPUPROF] guest wait for render thread=%.2fms | vertex pages hashed=%.0f (re-hashed in same frame=%.0f, changed mid-frame=%.2f) epochs=%.1f (isr %.1f) per frame | mid-frame changes this window: walk=%llu isr=%llu drain=%llu\n",
-                    ms(gp[GP_RTWAIT]), gp[GP_N_PAGEHASH] / 60.0, gp[GP_N_REHASH] / 60.0, gp[GP_N_MIDCHANGE] / 60.0, gp[GP_N_EPOCH] / 60.0,
+            dbg_ram("[GPUPROF] guest wait for render thread=%.2fms | vertex pages hashed=%.0f (static pages skipped=%.0f, re-hashed in same frame=%.0f, changed mid-frame=%.2f) epochs=%.1f (isr %.1f) per frame | mid-frame changes this window: walk=%llu isr=%llu drain=%llu\n",
+                    ms(gp[GP_RTWAIT]), gp[GP_N_PAGEHASH] / 60.0, gp[GP_N_PAGESKIP] / 60.0, gp[GP_N_REHASH] / 60.0, gp[GP_N_MIDCHANGE] / 60.0, gp[GP_N_EPOCH] / 60.0,
                     gp[GP_N_EPOCH_ISR] / 60.0, (unsigned long long)gp[GP_N_MID_WALK], (unsigned long long)gp[GP_N_MID_ISR], (unsigned long long)gp[GP_N_MID_DRAIN]);
             dbg_ram("[GPUPROF] guest ISR inside walk=%.2fms | replay: arena->upload=%.2f diag=%.2f prepass=%.2f pso=%.2f bind=%.2f (texsrc=%.2f srv=%.2f smp=%.2f) rt=%.2f draw=%.2f\n",
                     ms(gp[GP_IRQ]), ms(gp[GP_RP_ARENA]), ms(gp[GP_RP_DIAG]), ms(gp[GP_RP_PREPASS]), ms(gp[GP_RP_PSO]), ms(gp[GP_RP_BIND]),
                     ms(gp[GP_RP_TEXSRC]), ms(gp[GP_RP_SRV]), ms(gp[GP_RP_SMP]), ms(gp[GP_RP_RT]), ms(gp[GP_RP_DRAW]));
             dbg_ram("[GPUPROF] per frame: wall=%.2fms busy=%.2f (limiter idle=%.2f) walk=%.2f record=%.2f (prepare=%.2f vhash+copy=%.2f) replay=%.2f "
-                    "present=%.2f (fencewait=%.2f submit=%.2f) fbfill=%.2f | draws=%.0f vbytes=%.0fKB\n",
+                    "present=%.2f (fencewait=%.2f submit=%.2f) fbfill=%.2f | draws=%.0f vbytes=%.0fKB | cpwait=%.2f (%.1f per frame)\n",
                     wall, wall - ms(gp[GP_LIMIT]), ms(gp[GP_LIMIT]), ms(gp[GP_WALK] - gp[GP_RECORD]), ms(gp[GP_RECORD]), ms(gp[GP_PREPARE]), ms(gp[GP_VCOPY]),
                     ms(gp[GP_REPLAY]), ms(gp[GP_PRESENT]), ms(gp[GP_FENCEWAIT]), ms(gp[GP_SUBMIT]),
-                    ms(gp[GP_FBFILL]), gp[GP_DRAWS] / 60.0, gp[GP_VBYTES] / 1024.0 / 60.0);
+                    ms(gp[GP_FBFILL]), gp[GP_DRAWS] / 60.0, gp[GP_VBYTES] / 1024.0 / 60.0, ms(gp[GP_CPWAIT]), gp[GP_N_CPWAIT] / 60.0);
+            dbg_ram("[GPUPROF] CP thread: turn waits for guest callbacks=%.2fms, %.1f interrupts per frame (ISR %.2fms) | IBs parsed %.1f per frame "
+                    "(%.1f repeats for other tiles), %.0f dwords | constant blocks reused without compare %.0f per frame\n",
+                    ms(gp[GP_CPTURN]), gp[GP_N_IRQ] / 60.0, ms(gp[GP_IRQ]), gp[GP_N_IB] / 60.0, gp[GP_N_IB_REPEAT] / 60.0, gp[GP_IB_DWORDS] / 60.0,
+                    gp[GP_N_CBSKIP] / 60.0);
         }
     }
 
@@ -7032,6 +7657,7 @@ PPC_FUNC(__imp__XamInputGetKeystrokeEx) { PPC_FUNC_PROLOGUE(); ctx.r3.u32 = 0x00
 //   4. DIAG: file "press_now" in the working dir -> whitespace-separated button names
 //      (start back a b x y up down left right lb rb, or "wait"), each held 8 polls then released 8
 struct LswPad { uint16_t buttons; uint8_t lt, rt; int16_t lx, ly, rx, ry; };
+extern "C" void lsw_capture_request(const char* why);   // main.cpp: screenshot + RT dump + ft ring + guest memory snapshot
 static bool lsw_host_pad(LswPad& out) {
     typedef DWORD (WINAPI *PFN_XIGS)(DWORD, void*);
     static PFN_XIGS xigs = nullptr; static int tried = 0;
@@ -7097,6 +7723,7 @@ PPC_FUNC(__imp__XamInputGetState) {
             if (f) {
                 while (fscanf(f, "%31s", w) == 1) {
                     uint32_t hold = 8; if (char* c = strchr(w, ':')) { *c = 0; hold = (uint32_t)std::max(1, atoi(c + 1)); }
+                    if (!_stricmp(w, "capture")) { lsw_capture_request("press_now"); continue; }   // = the Switch ZL+ZR+R-stick combo
                     for (auto& b : kB) if (!_stricmp(w, b.name)) q.push_back({b.bit, b.lx, b.ly, hold});
                 }
                 fclose(f);

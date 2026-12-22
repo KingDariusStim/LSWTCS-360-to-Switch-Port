@@ -147,7 +147,7 @@ add_executable(lswtcs
     "${RT}/main.cpp" "${RT}/kernel_stubs.cpp" "${RT}/gpu_ringbuf.cpp" "${RT}/native_lz2k.cpp" "${RT}/native_reverb.cpp"
     "${RT}/native_crt.cpp" "${RT}/lsw_net_host.cpp"
     source/platform_switch.cpp source/win32_switch.cpp source/null_backends.cpp source/linux_shim.cpp
-    source/gl_backend.cpp source/mesa_shim.cpp source/audio_switch.cpp)
+    source/gl_backend.cpp source/mesa_shim.cpp source/audio_switch.cpp source/usb_link.cpp)
 # The runtime's main() runs on a 16 MB thread started by platform_switch.cpp.
 set_source_files_properties("${RT}/main.cpp" PROPERTIES COMPILE_DEFINITIONS "main=lsw_runtime_main")
 target_include_directories(lswtcs PRIVATE
@@ -186,7 +186,7 @@ if(LSW_RPMALLOC)
     # Own object library: the runtime target's Win32 shim headers and flags must not reach rpmalloc.
     add_library(lsw_rpmalloc OBJECT third_party/rpmalloc/rpmalloc_switch.c)
     target_include_directories(lsw_rpmalloc PRIVATE third_party/rpmalloc/shim third_party/rpmalloc)
-    target_compile_options(lsw_rpmalloc PRIVATE ${LSW_ARCH_FLAGS} -O2 -w)
+    target_compile_options(lsw_rpmalloc PRIVATE ${LSW_ARCH_FLAGS} -O2 -w -fno-omit-frame-pointer)   # [RPM] call-site walk
     target_sources(lswtcs PRIVATE $<TARGET_OBJECTS:lsw_rpmalloc>)
     target_link_options(lswtcs PRIVATE
         -Wl,--wrap=_malloc_r -Wl,--wrap=_free_r -Wl,--wrap=_realloc_r -Wl,--wrap=_calloc_r
