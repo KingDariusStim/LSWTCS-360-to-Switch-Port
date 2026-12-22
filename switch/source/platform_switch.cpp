@@ -191,6 +191,104 @@ extern "C" void lsw_process_mem(uint64_t* used, uint64_t* total) {
 // rpmalloc_switch.c: allocator breakdown (live / cached / slack, top call sites) and the calling thread's heap id.
 extern "C" void lsw_rpmalloc_report(int level);
 extern "C" int lsw_rp_thread_heap_id(void);
+// DIAG ([NXSVC], every 5 s): kernel calls that run long inside the kernel on the calling core. CPTRACE 2026-12-22:
+// the CP thread's 250 us sleeps returned 3-6 ms late whenever a GL thread (glthread worker, or the render thread with
+// glthread off) shared its core, at any CP priority up to 0x1C, so the GL thread holds the core non-preemptibly:
+// in-kernel memory work (nvMap allocations = svcSetMemoryAttribute over the buffer, mappings) is the suspect.
+// Counts, total and worst time, bytes, and the core that called, per call kind.
+extern "C" void lsw_ioctl_report();
+namespace {
+struct SvcStat { const char* name; std::atomic<uint64_t> n{0}, ns{0}, max_ns{0}, bytes{0}, by_core[4]; };
+SvcStat g_svc[9] = {{"SetMemoryAttribute"}, {"MapPhysicalMemory"}, {"UnmapPhysicalMemory"}, {"CreateTransferMemory"},
+                    {"MapTransferMemory"}, {"UnmapTransferMemory"}, {"SendSyncRequest"}, {"MapSharedMemory"}, {"SetMemoryPermission"}};
+std::atomic<uint64_t> g_svc_report_tick{0};
+inline void svc_note(int i, uint64_t t0, uint64_t bytes) {
+    const uint64_t t1 = armGetSystemTick();
+    const uint64_t ns = armTicksToNs(t1 - t0);
+    SvcStat& s = g_svc[i];
+    s.n.fetch_add(1, std::memory_order_relaxed); s.ns.fetch_add(ns, std::memory_order_relaxed); s.bytes.fetch_add(bytes, std::memory_order_relaxed);
+    uint64_t m = s.max_ns.load(std::memory_order_relaxed);
+    while (ns > m && !s.max_ns.compare_exchange_weak(m, ns, std::memory_order_relaxed)) {}
+    if (ns > 200000) {   // > 0.2 ms: which core paid
+        u64 mask = 0; s32 core = -1;
+        if (R_SUCCEEDED(svcGetThreadCoreMask(&core, &mask, CUR_THREAD_HANDLE)) && core >= 0 && core < 4) s.by_core[core].fetch_add(1, std::memory_order_relaxed);
+    }
+    uint64_t due = g_svc_report_tick.load(std::memory_order_relaxed);
+    if (due == 0) { g_svc_report_tick.compare_exchange_strong(due, t1 + armNsToTicks(5000000000ull)); return; }
+    if (t1 < due || !g_svc_report_tick.compare_exchange_strong(due, t1 + armNsToTicks(5000000000ull))) return;
+    char line[640]; int k = snprintf(line, sizeof line, "[NXSVC] 5 s:");
+    for (SvcStat& x : g_svc) {
+        const uint64_t n = x.n.exchange(0), tot = x.ns.exchange(0), mx = x.max_ns.exchange(0), by = x.bytes.exchange(0);
+        const uint64_t c0 = x.by_core[0].exchange(0), c1 = x.by_core[1].exchange(0), c2 = x.by_core[2].exchange(0);
+        if (!n) continue;
+        k += snprintf(line + k, sizeof line - k, " %s n=%llu %.2f ms max %.2f ms %llu KB slow/core %llu/%llu/%llu |", x.name, (unsigned long long)n,
+                      tot / 1e6, mx / 1e6, (unsigned long long)(by >> 10), (unsigned long long)c0, (unsigned long long)c1, (unsigned long long)c2);
+        if (k >= int(sizeof line) - 80) break;
+    }
+    printf("%s\n", line);
+    lsw_ioctl_report();
+}
+}
+extern "C" Result __real_svcSetMemoryAttribute(void*, u64, u32, u32);
+extern "C" Result __wrap_svcSetMemoryAttribute(void* a, u64 s, u32 v0, u32 v1) { const uint64_t t0 = armGetSystemTick(); const Result r = __real_svcSetMemoryAttribute(a, s, v0, v1); svc_note(0, t0, s); return r; }
+extern "C" Result __real_svcMapPhysicalMemory(void*, u64);
+extern "C" Result __wrap_svcMapPhysicalMemory(void* a, u64 s) { const uint64_t t0 = armGetSystemTick(); const Result r = __real_svcMapPhysicalMemory(a, s); svc_note(1, t0, s); return r; }
+extern "C" Result __real_svcUnmapPhysicalMemory(void*, u64);
+extern "C" Result __wrap_svcUnmapPhysicalMemory(void* a, u64 s) { const uint64_t t0 = armGetSystemTick(); const Result r = __real_svcUnmapPhysicalMemory(a, s); svc_note(2, t0, s); return r; }
+extern "C" Result __real_svcCreateTransferMemory(Handle*, void*, size_t, u32);
+extern "C" Result __wrap_svcCreateTransferMemory(Handle* h, void* a, size_t s, u32 p) { const uint64_t t0 = armGetSystemTick(); const Result r = __real_svcCreateTransferMemory(h, a, s, p); svc_note(3, t0, s); return r; }
+extern "C" Result __real_svcMapTransferMemory(Handle, void*, size_t, u32);
+extern "C" Result __wrap_svcMapTransferMemory(Handle h, void* a, size_t s, u32 p) { const uint64_t t0 = armGetSystemTick(); const Result r = __real_svcMapTransferMemory(h, a, s, p); svc_note(4, t0, s); return r; }
+extern "C" Result __real_svcUnmapTransferMemory(Handle, void*, size_t);
+extern "C" Result __wrap_svcUnmapTransferMemory(Handle h, void* a, size_t s) { const uint64_t t0 = armGetSystemTick(); const Result r = __real_svcUnmapTransferMemory(h, a, s); svc_note(5, t0, s); return r; }
+extern "C" void lsw_cpev_ext(char k, uint32_t a, uint32_t b);   // kernel_stubs.cpp CPTRACE: Q/q = slow IPC begin/end on core 2 (a = us, b = core)
+extern "C" Result __real_svcSendSyncRequest(Handle);
+extern "C" Result __wrap_svcSendSyncRequest(Handle h) {
+    const uint64_t t0 = armGetSystemTick(); const Result r = __real_svcSendSyncRequest(h); svc_note(6, t0, 0);
+    const uint64_t us = armTicksToNs(armGetSystemTick() - t0) / 1000;
+    if (us > 300) { u64 mask = 0; s32 core = -1; svcGetThreadCoreMask(&core, &mask, CUR_THREAD_HANDLE);
+        lsw_cpev_ext('Q', uint32_t(us), uint32_t(core)); }   // its begin = end - us
+    return r;
+}
+// nvdrv ioctls by request code (type:nr), count / total / worst, in the [NXSVC] line (table of 24, first come).
+namespace {
+struct IoctlStat { std::atomic<uint32_t> code{0}; std::atomic<uint64_t> n{0}, ns{0}, max_ns{0}; };
+IoctlStat g_ioctl[24];
+void ioctl_note(u32 request, uint64_t t0) {
+    const uint64_t ns = armTicksToNs(armGetSystemTick() - t0);
+    const uint32_t code = ((request >> 8) & 0xFFu) << 8 | (request & 0xFFu) | 0x10000u;   // never 0
+    for (IoctlStat& s : g_ioctl) {
+        uint32_t c = s.code.load(std::memory_order_relaxed);
+        if (c == 0 && !s.code.compare_exchange_strong(c, code)) { if (c != code) continue; }
+        else if (c != code) continue;
+        s.n.fetch_add(1, std::memory_order_relaxed); s.ns.fetch_add(ns, std::memory_order_relaxed);
+        uint64_t m = s.max_ns.load(std::memory_order_relaxed);
+        while (ns > m && !s.max_ns.compare_exchange_weak(m, ns, std::memory_order_relaxed)) {}
+        return;
+    }
+}
+}
+extern "C" void lsw_ioctl_report() {   // appended to the [NXSVC] print
+    char line[640]; int k = snprintf(line, sizeof line, "[NXSVC] nvdrv ioctls (type:nr n total-ms max-ms):");
+    for (IoctlStat& s : g_ioctl) {
+        const uint32_t c = s.code.load(); if (!c) break;
+        const uint64_t n = s.n.exchange(0), tot = s.ns.exchange(0), mx = s.max_ns.exchange(0);
+        if (!n) continue;
+        k += snprintf(line + k, sizeof line - k, " %02X:%02X %llu %.1f %.2f |", (c >> 8) & 0xFF, c & 0xFF, (unsigned long long)n, tot / 1e6, mx / 1e6);
+        if (k >= int(sizeof line) - 40) break;
+    }
+    printf("%s\n", line);
+}
+extern "C" Result __real_nvIoctl(u32, u32, void*);
+extern "C" Result __wrap_nvIoctl(u32 fd, u32 request, void* argp) { const uint64_t t0 = armGetSystemTick(); const Result r = __real_nvIoctl(fd, request, argp); ioctl_note(request, t0); return r; }
+extern "C" Result __real_nvIoctl2(u32, u32, void*, const void*, size_t);
+extern "C" Result __wrap_nvIoctl2(u32 fd, u32 request, void* argp, const void* ib, size_t ibs) { const uint64_t t0 = armGetSystemTick(); const Result r = __real_nvIoctl2(fd, request, argp, ib, ibs); ioctl_note(request, t0); return r; }
+extern "C" Result __real_nvIoctl3(u32, u32, void*, void*, size_t);
+extern "C" Result __wrap_nvIoctl3(u32 fd, u32 request, void* argp, void* ob, size_t obs) { const uint64_t t0 = armGetSystemTick(); const Result r = __real_nvIoctl3(fd, request, argp, ob, obs); ioctl_note(request, t0); return r; }
+extern "C" Result __real_svcMapSharedMemory(Handle, void*, size_t, u32);
+extern "C" Result __wrap_svcMapSharedMemory(Handle h, void* a, size_t s, u32 p) { const uint64_t t0 = armGetSystemTick(); const Result r = __real_svcMapSharedMemory(h, a, s, p); svc_note(7, t0, s); return r; }
+extern "C" Result __real_svcSetMemoryPermission(void*, u64, u32);
+extern "C" Result __wrap_svcSetMemoryPermission(void* a, u64 s, u32 p) { const uint64_t t0 = armGetSystemTick(); const Result r = __real_svcSetMemoryPermission(a, s, p); svc_note(8, t0, s); return r; }
 extern "C" int __wrap_pthread_create(pthread_t* t, const pthread_attr_t* attr, void* (*fn)(void*), void* arg) {
     g_threads_created.fetch_add(1);
     pthread_attr_t a;
@@ -306,6 +404,13 @@ extern "C" void lsw_profiler_thread_setup() {
     printf("[NX] sampling profiler thread priority 0x2A (rc 0x%X), 1 ms, sampleprof.txt every 20 s\n", rc);
 }
 extern "C" uint64_t lsw_tick_ns(void) { return armTicksToNs(armGetSystemTick()); }
+// CPU time the calling thread has run so far (all cores): wall minus this is time it spent descheduled or blocked.
+uint64_t g_cpu_ns_render = 0;   // gl_backend.cpp frame_done samples it; kernel_stubs.cpp prints it
+extern "C" uint64_t lsw_self_cpu_ns(void) {
+    u64 t = 0;
+    if (R_FAILED(svcGetInfo(&t, hosversionAtLeast(13, 0, 0) ? InfoType_ThreadTickCount : InfoType_ThreadTickCountDeprecated, CUR_THREAD_HANDLE, UINT64_MAX))) return 0;
+    return armTicksToNs(t);
+}
 // CP thread (kernel_stubs.cpp LSWTCS_CPTHREAD): core 2 below the glthread worker (0x2C), so the driver work the render
 // thread waits on still comes first there; LSWTCS_CPTHREAD_PRIO overrides.
 // XMA decode worker (lsw_xma.cc): core 1 below the render thread (0x2C); LSWTCS_XMA_CORE / LSWTCS_XMA_PRIO override.
@@ -316,6 +421,17 @@ extern "C" void lsw_xma_worker_setup(void) {
     const Result rp = svcSetThreadPriority(CUR_THREAD_HANDLE, prio);
     printf("[NX] XMA worker pinned to core %d, priority 0x%X (rc 0x%X / 0x%X)\n", core, prio, rc, rp);
 }
+// Network worker (lsw_net.inc net_worker): since the socket readiness cache (2026-12-22) it polls the guest sockets
+// every 2 ms, an IPC each time. A std::thread without a core lands on its creator's core = the game's core 0; here it
+// goes to core 2 below the CP thread (0x2B), glthread (0x2C) and the compile worker (0x2D). LSWTCS_NET_CORE / _PRIO.
+extern "C" void lsw_net_worker_setup(void) {
+    const char* c = getenv("LSWTCS_NET_CORE"); const int core = c ? int(strtol(c, nullptr, 0)) : 2;
+    const char* p = getenv("LSWTCS_NET_PRIO"); const int prio = p ? int(strtol(p, nullptr, 0)) : 0x2E;
+    const Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core);
+    const Result rp = svcSetThreadPriority(CUR_THREAD_HANDLE, prio);
+    printf("[NX] network worker pinned to core %d, priority 0x%X (rc 0x%X / 0x%X)\n", core, prio, rc, rp);
+}
+extern "C" void lsw_cp_thread_prio(int prio) { svcSetThreadPriority(CUR_THREAD_HANDLE, prio); }   // CP split: pass 2 at LSWTCS_CPSPLIT_PRIO2
 extern "C" void lsw_cp_thread_setup(void) {
     // Default core 2, priority 0x2B: above the glthread worker (0x2C). The CP thread is on the game's critical path
     // (the guest blocks on its fences); measured 2026-12-21 hub: 0x2D 50.7 fps -> 0x2B 52.3 fps. LSWTCS_CPTHREAD_CORE /
@@ -412,10 +528,223 @@ extern "C" void __libnx_exception_handler(ThreadExceptionDump* ctx) {
     svcExitProcess();
 }
 
+// ---- page write-watch: exception entry with a resume path ------------------------------------
+// libnx's weak __libnx_exception_entry copies the kernel's frame into one global dump and runs
+// __libnx_exception_handler on one static stack with no way back to the faulting instruction. The page
+// write-watch (kernel_stubs.cpp gpu_shm_track, LSWTCS_PAGEWATCH) needs exactly that way back: a guest
+// store into a read-only vertex page must be noted, the page made writable, the store re-executed.
+// How the kernel delivers a user exception (mesosphere kern_exception_handlers.cpp HandleUserException):
+// the ExceptionInfo (x0..x8, lr, sp, pc, pstate, afsr, esr, far = ThreadExceptionFrameA64) is written
+// into the process-local region, x0 = type (0x101 data abort), x1 = its address, sp = the end of the
+// PLR's small data area (~300 bytes), pc = _start; x9..x28, fp and the NEON registers keep the faulting
+// thread's values. svcReturnFromException(0) restores x0..x8, lr, sp, pc, pstate FROM THE PLR and
+// resumes, so a handler that leaves the frame alone and preserves x9..x28/q0..q31 re-executes the
+// faulting store. One user exception runs at a time per process (KProcess::EnterUserException makes a
+// second faulting thread wait), so the single exception stack below is safe to borrow.
+// This entry: fast path on __nx_exception_stack (the PLR stack is too small for the NEON save), C
+// lsw_fault_handler decides; handled -> svcReturnFromException(0); not ours -> libnx's own sequence,
+// transcribed from the installed libnx exception.o, which ends in __libnx_exception_handler above.
+extern "C" int lsw_pagewatch_fault(uint64_t far);   // kernel_stubs.cpp: 1 = page made writable, resume
+extern "C" int lsw_fault_handler(u64 type, const ThreadExceptionFrameA64* f) {
+    if (!f || type != 0x101 /* ExceptionType_DataAbort */) return 0;
+    const u32 esr = f->esr;
+    // EC 0x24 = data abort from EL0; WnR (bit 6) = a write; FnV (bit 10) = FAR not valid; DFSC 0b0011xx = permission fault
+    if ((esr >> 26) != 0x24 || !(esr & (1u << 6)) || (esr & (1u << 10)) || (esr & 0x3Cu) != 0x0Cu) return 0;
+    return lsw_pagewatch_fault(f->far);
+}
+__asm__(R"ASM(
+    .section .text.__libnx_exception_entry, "ax", %progbits
+    .global __libnx_exception_entry
+    .type __libnx_exception_entry, %function
+    .balign 4
+__libnx_exception_entry:
+    cbz     x1, 9f
+    // fast path: x2 = PLR sp, switch to the exception stack, save what C may clobber (x9-x18, q0-q31)
+    mov     x2, sp
+    adrp    x3, __nx_exception_stack
+    add     x3, x3, :lo12:__nx_exception_stack
+    adrp    x4, __nx_exception_stack_size
+    ldr     x4, [x4, :lo12:__nx_exception_stack_size]
+    add     x3, x3, x4
+    and     x3, x3, #0xFFFFFFFFFFFFFFF0
+    sub     x3, x3, #624
+    mov     sp, x3
+    stp     x9, x10, [sp, #0]
+    stp     x11, x12, [sp, #16]
+    stp     x13, x14, [sp, #32]
+    stp     x15, x16, [sp, #48]
+    stp     x17, x18, [sp, #64]
+    stp     x0, x1, [sp, #80]
+    str     x2, [sp, #96]
+    stp     q0, q1, [sp, #112]
+    stp     q2, q3, [sp, #144]
+    stp     q4, q5, [sp, #176]
+    stp     q6, q7, [sp, #208]
+    stp     q8, q9, [sp, #240]
+    stp     q10, q11, [sp, #272]
+    stp     q12, q13, [sp, #304]
+    stp     q14, q15, [sp, #336]
+    stp     q16, q17, [sp, #368]
+    stp     q18, q19, [sp, #400]
+    stp     q20, q21, [sp, #432]
+    stp     q22, q23, [sp, #464]
+    stp     q24, q25, [sp, #496]
+    stp     q26, q27, [sp, #528]
+    stp     q28, q29, [sp, #560]
+    stp     q30, q31, [sp, #592]
+    bl      lsw_fault_handler
+    mov     x8, x0
+    ldp     q0, q1, [sp, #112]
+    ldp     q2, q3, [sp, #144]
+    ldp     q4, q5, [sp, #176]
+    ldp     q6, q7, [sp, #208]
+    ldp     q8, q9, [sp, #240]
+    ldp     q10, q11, [sp, #272]
+    ldp     q12, q13, [sp, #304]
+    ldp     q14, q15, [sp, #336]
+    ldp     q16, q17, [sp, #368]
+    ldp     q18, q19, [sp, #400]
+    ldp     q20, q21, [sp, #432]
+    ldp     q22, q23, [sp, #464]
+    ldp     q24, q25, [sp, #496]
+    ldp     q26, q27, [sp, #528]
+    ldp     q28, q29, [sp, #560]
+    ldp     q30, q31, [sp, #592]
+    ldp     x9, x10, [sp, #0]
+    ldp     x11, x12, [sp, #16]
+    ldp     x13, x14, [sp, #32]
+    ldp     x15, x16, [sp, #48]
+    ldp     x17, x18, [sp, #64]
+    ldp     x0, x1, [sp, #80]
+    ldr     x2, [sp, #96]
+    mov     sp, x2
+    cbz     w8, 1f
+    mov     w0, wzr
+    bl      svcReturnFromException
+    b       .
+1:
+    // not ours: libnx's __libnx_exception_entry (exception.o), transcribed. Abort if being debugged
+    // (unless __nx_exception_ignoredebug), copy the frame into __nx_exceptiondump, redirect the thread
+    // to __libnx_exception_returnentry on __nx_exception_stack, which calls __libnx_exception_handler.
+    stp     x9, x10, [sp, #-16]!
+    stp     x11, x12, [sp, #-16]!
+    stp     x13, x14, [sp, #-16]!
+    stp     x15, x16, [sp, #-16]!
+    stp     x17, x18, [sp, #-16]!
+    stp     x19, x20, [sp, #-16]!
+    str     x21, [sp, #-16]!
+    stp     x0, x1, [sp, #-16]!
+    sub     sp, sp, #0x10
+    mov     x0, sp
+    mov     x1, #8
+    mov     w2, wzr
+    mov     x3, #0
+    bl      svcGetInfo
+    mov     w6, w0
+    ldr     x7, [sp], #16
+    ldp     x0, x1, [sp], #16
+    ldr     x21, [sp], #16
+    ldp     x19, x20, [sp], #16
+    ldp     x17, x18, [sp], #16
+    ldp     x15, x16, [sp], #16
+    ldp     x13, x14, [sp], #16
+    ldp     x11, x12, [sp], #16
+    ldp     x9, x10, [sp], #16
+    cbnz    w6, 9f
+    adrp    x6, __nx_exception_ignoredebug
+    ldr     w5, [x6, :lo12:__nx_exception_ignoredebug]
+    cbnz    w5, 2f
+    cbnz    x7, 9f
+2:
+    adrp    x2, __nx_exceptiondump
+    add     x2, x2, :lo12:__nx_exceptiondump
+    mov     x5, x2
+    str     w0, [x2], #4
+    str     wzr, [x2], #4
+    str     wzr, [x2], #4
+    str     wzr, [x2], #4
+    ldp     x3, x4, [x1]
+    str     x5, [x1], #16
+    stp     x3, x4, [x2], #16
+    ldp     x3, x4, [x1], #16
+    stp     x3, x4, [x2], #16
+    ldp     x3, x4, [x1], #16
+    stp     x3, x4, [x2], #16
+    ldp     x3, x4, [x1], #16
+    stp     x3, x4, [x2], #16
+    ldr     x3, [x1], #8
+    str     x3, [x2], #8
+    str     x9, [x2], #8
+    stp     x10, x11, [x2], #16
+    stp     x12, x13, [x2], #16
+    stp     x14, x15, [x2], #16
+    stp     x16, x17, [x2], #16
+    stp     x18, x19, [x2], #16
+    stp     x20, x21, [x2], #16
+    stp     x22, x23, [x2], #16
+    stp     x24, x25, [x2], #16
+    stp     x26, x27, [x2], #16
+    str     x28, [x2], #8
+    str     x29, [x2], #8
+    ldr     x3, [x1], #8
+    str     x3, [x2], #8
+    adrp    x4, __nx_exception_stack
+    add     x4, x4, :lo12:__nx_exception_stack
+    adrp    x5, __nx_exception_stack_size
+    ldr     x5, [x5, :lo12:__nx_exception_stack_size]
+    add     x4, x4, x5
+    ldr     x3, [x1]
+    str     x4, [x1], #8
+    str     x3, [x2], #8
+    adrp    x4, __libnx_exception_returnentry
+    add     x4, x4, :lo12:__libnx_exception_returnentry
+    ldr     x3, [x1]
+    str     x4, [x1], #8
+    str     x3, [x2], #8
+    str     xzr, [x2], #8
+    stp     q0, q1, [x2], #32
+    stp     q2, q3, [x2], #32
+    stp     q4, q5, [x2], #32
+    stp     q6, q7, [x2], #32
+    stp     q8, q9, [x2], #32
+    stp     q10, q11, [x2], #32
+    stp     q12, q13, [x2], #32
+    stp     q14, q15, [x2], #32
+    stp     q16, q17, [x2], #32
+    stp     q18, q19, [x2], #32
+    stp     q20, q21, [x2], #32
+    stp     q22, q23, [x2], #32
+    stp     q24, q25, [x2], #32
+    stp     q26, q27, [x2], #32
+    stp     q28, q29, [x2], #32
+    stp     q30, q31, [x2], #32
+    ldr     w3, [x1], #4
+    str     w3, [x2], #4
+    ldr     w3, [x1], #4
+    str     w3, [x2], #4
+    ldr     w3, [x1], #4
+    str     w3, [x2], #4
+    ldr     w3, [x1], #4
+    str     w3, [x2], #4
+    ldr     x3, [x1], #8
+    str     x3, [x2], #8
+    mov     w0, wzr
+    b       8f
+9:
+    mov     w0, #0xf801
+8:
+    bl      svcReturnFromException
+    b       .
+    .size __libnx_exception_entry, . - __libnx_exception_entry
+    .previous
+)ASM");
+
 // exit/abort wrappers (-Wl,--wrap=...): log who ended the process. Symbolize like crash offsets.
 extern "C" [[noreturn]] void __real_exit(int);
 extern "C" [[noreturn]] void __real_abort(void);
+extern "C" volatile int g_lsw_exiting = 0;   // gl_backend.cpp: the render thread parks instead of swapping on a torn-down window (fatal 2349-0008)
 extern "C" [[noreturn]] void __wrap_exit(int code) {
+    g_lsw_exiting = 1;
     printf("[NX] exit(%d) called from +0x%llX\n", code,
            (unsigned long long)((u64)__builtin_return_address(0) - (u64)&__start__));
     fflush(stdout);
@@ -556,6 +885,23 @@ const Range kRanges[] = {
 };
 }
 
+// Page write-watch support (kernel_stubs.cpp gpu_shm_track): single pages of the 512 MB range go read-only and
+// back. svcSetMemoryPermission needs a memory state with KMemoryState_FlagCanReprotect (mesosphere
+// kern_k_memory_block.hpp: Normal, CodeData, AliasCodeData only). Code memory (svcControlCodeMemory MapOwner) is
+// GeneratedCode and refuses it, so that range is mapped with svcMapProcessCodeMemory (AliasCode) and made writable
+// with svcSetProcessMemoryPermission (-> AliasCodeData) instead. Both SVCs are in hbloader's capabilities and the
+// process handle comes from hbloader (envGetOwnProcessHandle). LSWTCS_ALIASMAP=0 keeps the code-memory mapping.
+static int g_guest_reprotectable = 0;
+extern "C" int lsw_switch_guest_reprotectable(void) { return g_guest_reprotectable; }
+extern "C" uint32_t lsw_switch_page_protect(void* p, size_t n, int writable) {
+    return svcSetMemoryPermission(p, n, writable ? Perm_Rw : Perm_R);
+}
+extern "C" int lsw_switch_page_writable(const void* p) {
+    MemoryInfo mi; u32 pi;
+    if (R_FAILED(svcQueryMemory(&mi, &pi, (u64)p))) return 1;
+    return (mi.perm & Perm_W) != 0;
+}
+
 extern "C" uint8_t* lsw_switch_guest_window(size_t size) {
     virtmemLock();
     uint8_t* w = (uint8_t*)virtmemFindAslr(size, 0x10000);
@@ -570,11 +916,30 @@ extern "C" uint8_t* lsw_switch_guest_window(size_t size) {
         void* src = aligned_alloc(0x1000, r.size);
         if (!src) { printf("[NX]   %-40s alloc 0x%llX FAILED\n", r.what, (unsigned long long)r.size); return nullptr; }
         Handle h;
-        Result rc = svcCreateCodeMemory(&h, src, r.size);
-        if (R_SUCCEEDED(rc)) rc = svcControlCodeMemory(h, CodeMapOperation_MapOwner, w + r.off, r.size, Perm_Rw);
-        if (R_FAILED(rc)) { printf("[NX]   %-40s map FAILED rc=0x%X\n", r.what, rc); return nullptr; }
+        Result rc = 0;
+        bool aliased = false;
+        const char* am = getenv("LSWTCS_ALIASMAP");
+        if (r.off == 0x80000000ull && !(am && am[0] == '0')) {
+            const Handle proc = envGetOwnProcessHandle();
+            if (proc == INVALID_HANDLE) printf("[NX]   no own process handle from the loader: 512 MB range stays code memory (no page write-watch)\n");
+            else {
+                rc = svcMapProcessCodeMemory(proc, (u64)(w + r.off), (u64)src, r.size);
+                if (R_SUCCEEDED(rc)) {
+                    rc = svcSetProcessMemoryPermission(proc, (u64)(w + r.off), r.size, Perm_Rw);
+                    if (R_FAILED(rc)) svcUnmapProcessCodeMemory(proc, (u64)(w + r.off), (u64)src, r.size);
+                }
+                if (R_SUCCEEDED(rc)) { aliased = true; g_guest_reprotectable = 1; }
+                else printf("[NX]   alias mapping of the 512 MB range failed rc=0x%X: code memory instead (no page write-watch)\n", rc);
+            }
+        }
+        if (!aliased) {
+            rc = svcCreateCodeMemory(&h, src, r.size);
+            if (R_SUCCEEDED(rc)) rc = svcControlCodeMemory(h, CodeMapOperation_MapOwner, w + r.off, r.size, Perm_Rw);
+            if (R_FAILED(rc)) { printf("[NX]   %-40s map FAILED rc=0x%X\n", r.what, rc); return nullptr; }
+        }
         memset(w + r.off, 0, r.size);
-        printf("[NX]   +0x%09llX %-40s %4llu MB\n", (unsigned long long)r.off, r.what, (unsigned long long)(r.size >> 20));
+        printf("[NX]   +0x%09llX %-40s %4llu MB%s\n", (unsigned long long)r.off, r.what, (unsigned long long)(r.size >> 20),
+               aliased ? " (alias mapping, pages reprotectable)" : "");
     }
     printf("[NX] UsedMemory after window: %llu MB\n", (unsigned long long)(info_u64(InfoType_UsedMemorySize) >> 20));
     return w;

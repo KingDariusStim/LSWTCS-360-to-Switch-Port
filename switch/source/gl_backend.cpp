@@ -10,6 +10,8 @@
 // viewport/NDC values (same as the PC's) apply unchanged and framebuffer row 0 is the top of the
 // image; the final blit to the window flips it.
 #include <switch.h>
+extern "C" volatile int g_lsw_exiting;      // platform_switch.cpp: set by exit(); the render thread must not swap on a torn-down window
+extern "C" void lsw_usblink_flush_sd();     // usb_link.cpp: the log ring onto the SD now
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <glad/glad.h>
@@ -541,9 +543,12 @@ void compile_worker_main(int index) {
     // Worker 0 on core 2 (idle). Worker 1 on core 0 at the lowest priority: the guest threads live there
     // but are held while a new scene's programs build, and any guest thread that runs takes precedence.
     if (index == 1) {
-        pin_to_core(0, "shader-compile worker 1");
-        const Result rc = svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);   // lowest application priority
-        printf("[NX] shader-compile worker 1 priority 0x3B (rc 0x%X)\n", rc);
+        // Core 1 at 0x2E, below the render thread (0x2C) and the XMA/USB-link threads (0x2D): it runs in
+        // the render thread's GPU waits. It lived on core 0 at 0x3B until 2026-12-22, where the guest left
+        // it no slot during gameplay (every program it held was taken over by the render thread at once).
+        pin_to_core(1, "shader-compile worker 1");
+        const Result rc = svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2E);
+        printf("[NX] shader-compile worker 1 on core 1, priority 0x2E (rc 0x%X)\n", rc);
     } else {
         // Core 2 at 0x2D: below Mesa's glthread worker (0x2C) and the audio output thread (0x2B) there.
         pin_to_core(2, "shader-compile worker");
@@ -601,6 +606,15 @@ void compile_worker_main(int index) {
 // ever, 2026-12-20) or has held it longer than kTakeoverNs. Never waits silently for more than kReportNs.
 extern uint64_t g_replays;   // defined with the texture cache below
 constexpr uint64_t kTakeoverNs = 1000000000ull, kReportNs = 2000000000ull;
+// LSWTCS_GLWAITMS (default 0 = hold the frame until every program is built): the longest a replay waits for
+// its programs. Past it the frame goes out without the draws whose program is still building (they appear
+// a few frames later, when a worker finishes) instead of freezing picture and audio for 0.3-2.3 s per new
+// scene (gameplay stutter, 2026-12-22). With a budget the render thread never builds a program itself.
+uint64_t prog_wait_budget_ns() {
+    static const uint64_t ns = [] { const char* e = getenv("LSWTCS_GLWAITMS"); return e ? uint64_t(strtoul(e, nullptr, 0)) * 1000000ull : 0ull; }();
+    return ns;
+}
+uint64_t g_frames_partial = 0;   // replays sent out with draws skipped because their program was still building
 void wait_frame_programs() {
     auto pending = [] {
         for (uint64_t k : g_frame_wait) {
@@ -627,11 +641,21 @@ void wait_frame_programs() {
     };
     std::unique_lock<std::mutex> lk(g_prog_mtx);
     if (!pending()) return;
-    host_audio_hold(true);   // the game's audio waits with the picture (audio_switch.cpp)
+    const uint64_t budget = prog_wait_budget_ns();
+    if (!budget) host_audio_hold(true);   // the game's audio waits with the picture (audio_switch.cpp)
     const uint64_t t_wait0 = gp_now();
     uint64_t t_report = t_wait0;
     uint32_t takeovers = 0;
+    bool out_of_time = false;
     while (pending()) {
+        if (budget) {   // bounded wait: the workers build, this thread only waits
+            const uint64_t now = gp_now();
+            if (now - t_wait0 >= budget) { out_of_time = true; break; }
+            const uint64_t left = budget - (now - t_wait0);
+            rt_mark(RT_WAIT, g_frame_wait.empty() ? 0 : g_frame_wait.front());
+            g_prog_done_cv.wait_for(lk, std::chrono::nanoseconds(left < 100000000ull ? left : 100000000ull));
+            continue;
+        }
         // 1. A program this frame needs that nobody has taken yet: build it here.
         bool built = false;
         for (auto q = g_prog_queue.begin(); q != g_prog_queue.end(); ++q) {
@@ -690,8 +714,21 @@ void wait_frame_programs() {
                (unsigned long long)((gp_now() - t_wait0) / 1000000), takeovers);
         fflush(stdout);
     }
+    if (out_of_time) {
+        ++g_frames_partial;
+        uint32_t still = 0;
+        for (uint64_t k : g_frame_wait) {
+            auto it = g_prog_entries.find(k);
+            if (it != g_prog_entries.end() && it->second.state == kProgQueued) ++still;
+        }
+        if (g_frames_partial <= 20 || (g_frames_partial % 60) == 0) {
+            printf("[GLWAIT] replay %llu: %llu ms budget spent, %u program(s) still building (%zu queued): their draws skipped this frame (%llu partial frames so far)\n",
+                   (unsigned long long)g_replays, (unsigned long long)(budget / 1000000), still, g_prog_queue.size(), (unsigned long long)g_frames_partial);
+            fflush(stdout);
+        }
+    }
     rt_mark(RT_REPLAY);
-    host_audio_hold(false);
+    if (!budget) host_audio_hold(false);
     g_frame_wait.clear();
 }
 
@@ -2060,6 +2097,7 @@ PresentSrc replay() {
     { RpScope rp(RP_TAKE); gpu_frame_take(); }
     LswGpuFrame& f = g_gpu_frame_render;   // replayed again if no newer frame was published
     ++g_replays;
+    g_cur_swap_fb = f.swap_fb & 0x1FFFFFFFu; g_presented_direct = false;   // direct present (gl_rt.inc do_resolve)
     ++g_gl_epoch;   // present / capture / clears changed state since the last replay
     g_tex_memo.clear();
     const bool gpurt = gpurt_on();
@@ -2467,14 +2505,17 @@ PresentSrc replay() {
     if (gpurt) {
         note_dest_used(f.swap_fb & 0x1FFFFFFFu);   // the presented frame is a use
         auto it = g_resolved.find(f.swap_fb & 0x1FFFFFFFu);
-        if (f.swap_fb && it != g_resolved.end() && it->second.t.tex) {
+        if (g_presented_direct && g_direct_src.tex) {
+            present = {single_fbo(g_direct_src), kSceneW, kSceneH};   // the window already has it; capture / hold read the render target
+            shown = "direct";
+        } else if (f.swap_fb && it != g_resolved.end() && it->second.t.tex) {
             present = {single_fbo(it->second.t), std::min<uint32_t>(it->second.t.w, kSceneW), std::min<uint32_t>(it->second.t.h, kSceneH)};
             shown = "resolve";
         } else {
             auto ct = g_rts.find((uint64_t(0) << 40) | (uint64_t(1280) << 16) | uint64_t(kDxgiRGBA8));
             if (ct != g_rts.end() && ct->second.t.tex) { present = {single_fbo(ct->second.t), kSceneW, kSceneH}; shown = "RT0"; }
         }
-        if (g_num_workers > 0 && !prog_wait_mode()) {   // keep this complete frame for frames held while programs compile
+        if (g_num_workers > 0 && !prog_wait_mode() && (g_replays & 7) == 0) {   // keep a recent complete frame for frames held while programs compile (every 8th: a full-screen blit)
             if (!g_last_good.tex) g_last_good = host_tex_create(kSceneW, kSceneH, kDxgiRGBA8);
             glDisable(GL_SCISSOR_TEST);
             glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -3135,7 +3176,10 @@ void gl_depth_probe() {
 std::mutex g_ft_mtx;
 uint32_t g_ft_hist[256];
 uint64_t g_ft_frames = 0, g_ft_sum_ns = 0, g_ft_max_ns = 0, g_ft_last_ns = 0;
+extern "C" uint64_t lsw_self_cpu_ns(void);   // platform_switch.cpp
+uint64_t g_cpu_ns_render = 0;                    // kernel_stubs.cpp [GPUPROF] cpu per frame
 void frame_done(uint64_t n) {
+    g_cpu_ns_render = lsw_self_cpu_ns();
     { std::lock_guard<std::mutex> lk(g_mtx); g_frames_done = n; }
     g_cv.notify_all();
     const uint64_t now = gp_now();
@@ -3243,7 +3287,9 @@ void swap_job(void*) {
 
 extern "C" __attribute__((weak)) void lsw_clocks_report(const char*) {}   // platform_switch.cpp
 extern "C" __attribute__((weak)) int lsw_cp_state() { return -1; }   // kernel_stubs.cpp CP thread: 0 idle 1 walking 2 present wait 3 turn wait
+extern "C" void lsw_sampleprof_render_thread();   // kernel_stubs.cpp: sampler slot 63 for this thread
 void render_thread_main() {
+    lsw_sampleprof_render_thread();
     pin_to_core(1, "render thread");
     g_rt_handle = threadGetCurHandle();   // the watchdog reads this thread's registers when it stops making progress
     lsw_core_load_start();
@@ -3281,7 +3327,7 @@ void render_thread_main() {
         maybe_resdump();
         { RpScope rp(RP_EVICT); evict_textures(); }
         if (g_glpipe) {   // present blit recorded here; GPU-queue cap, swap and fence run on the worker (swap_job)
-            { RpScope rp(RP_PRESENT); present_frame(shown); }
+            if (!g_presented_direct) { RpScope rp(RP_PRESENT); present_frame(shown); }
             gpu_prof_finish();
             ++g_pipe_swap_queued;
             lsw_glthread_call(swap_job, nullptr);
@@ -3294,11 +3340,15 @@ void render_thread_main() {
                 prev_frame = nullptr;
             }
             span_collect();
-            { RpScope rp(RP_PRESENT); present_frame(shown); }
+            if (!g_presented_direct) { RpScope rp(RP_PRESENT); present_frame(shown); }
             gpu_prof_finish();
             span_stamp(SPAN_PRESENT);
             bool swapped;
             rt_mark(RT_PRESENT);
+            if (g_lsw_exiting) {   // exit() is tearing the process down: a swap now ends in fatal 2349-0008 (binder NoInit, mesa fatalThrow)
+                printf("[NX] render thread parked: process exiting\n"); fflush(stdout);
+                for (;;) svcSleepThread(1000000000ull);
+            }
             { RpScope rp(RP_SWAP); swapped = eglSwapBuffers(g_display, g_surface); }   // blocks for vsync
             span_end();
             if (cap_queue()) prev_frame = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
@@ -3547,6 +3597,25 @@ void watchdog_thread_main() {
     }
 }
 
+// HOME menu "close" (AppletMessage_Exit): end the process at once. The request used to be ignored: the OS then killed
+// the process through exit(), whose static destructors ran under 25 live threads and whose window teardown made mesa's
+// next swap fatalThrow 2349-0008 (binder NoInit) with an all-zero register dump (2026-12-22).
+static void applet_poll() {
+    if (appletMainLoop()) return;
+    printf("[NX] applet exit requested: leaving\n"); fflush(stdout);
+    g_lsw_exiting = 1;
+    lsw_usblink_flush_sd();
+    svcSleepThread(50000000ull);
+    svcExitProcess();
+}
+// Frames the guest / CP may post ahead of the renderer (LSWTCS_FRAMEQ, default 1 = one in flight). 2: the renderer
+// replays frame N+1 on the CPU while the GPU still runs N, closing the GPU's idle gap between frames ([GLSPAN] idle
+// gap 3-4 ms, hub 2026-12-22) at the cost of a frame of latency; a frame published before the renderer took the
+// previous one replaces it (counted: [GPUPROF] frames replaced before take).
+static uint64_t frameq() {
+    static const uint64_t q = [] { const char* e = getenv("LSWTCS_FRAMEQ"); long v = e ? strtol(e, nullptr, 10) : 1; return uint64_t(v < 1 ? 1 : v > 3 ? 3 : v); }();
+    return q;
+}
 void gpu_d3d12_present(uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t) {
     static uint64_t frames = 0;
     if ((++frames % 300) == 0) printf("[NX] present #%llu\n", (unsigned long long)frames);
@@ -3559,11 +3628,11 @@ void gpu_d3d12_present(uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t) {
     const uint64_t t0 = gp_now();
     if (sync) {
         bool behind;
-        { std::lock_guard<std::mutex> lk(g_mtx); behind = g_frames_done != g_frames_posted; }
+        { std::lock_guard<std::mutex> lk(g_mtx); behind = g_frames_posted - g_frames_done >= frameq(); }
         if (behind)
             lswtcs_gil_blocking([](void*) {
                 std::unique_lock<std::mutex> lk(g_mtx);
-                g_cv.wait(lk, [] { return g_frames_done == g_frames_posted; });
+                g_cv.wait(lk, [] { return g_frames_posted - g_frames_done < frameq(); });
             }, nullptr);
     }
     {
@@ -3572,9 +3641,9 @@ void gpu_d3d12_present(uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t) {
     }
     g_cv.notify_all();
     g_gpuprof[GP_RTWAIT] += gp_now() - t0;
-    appletMainLoop();   // HOME / exit requests
+    applet_poll();   // HOME / exit requests
 }
-bool gpu_d3d12_poll() { return appletMainLoop(); }
+bool gpu_d3d12_poll() { applet_poll(); return true; }
 // CP thread (kernel_stubs.cpp LSWTCS_CPTHREAD=1), at the SWAP packet: the same one-frame-in-flight wait and post as
 // gpu_d3d12_present, on a host thread that holds no scheduler turn. Returns 1 (a capability probe before the first
 // frame is a post too: the render thread presents what is ready, nothing before the first swap).
@@ -3583,7 +3652,7 @@ extern "C" int lsw_present_post_async(void) {
     if (!probed) { probed = true; return 1; }
     {
         std::unique_lock<std::mutex> lk(g_mtx);
-        g_cv.wait(lk, [] { return g_frames_done == g_frames_posted; });
+        g_cv.wait(lk, [] { return g_frames_posted - g_frames_done < frameq(); });
         ++g_frames_posted;
     }
     g_cv.notify_all();

@@ -178,6 +178,11 @@ target_link_options(lswtcs PRIVATE
     -Wl,--wrap=__cxa_throw                 # log libstdc++ throws (no EH in the runtime)
     -Wl,--wrap=__malloc_lock               # DIAG: malloc lock contention (platform_switch.cpp)
     -Wl,--wrap=thrd_create                 # newlib thrd_success = 4, Mesa expects 0 (platform_switch.cpp)
+    # DIAG [NXSVC]: timed kernel calls (platform_switch.cpp svc_note)
+    -Wl,--wrap=svcSetMemoryAttribute -Wl,--wrap=svcMapPhysicalMemory -Wl,--wrap=svcUnmapPhysicalMemory
+    -Wl,--wrap=svcCreateTransferMemory -Wl,--wrap=svcMapTransferMemory -Wl,--wrap=svcUnmapTransferMemory
+    -Wl,--wrap=svcSendSyncRequest -Wl,--wrap=svcMapSharedMemory -Wl,--wrap=svcSetMemoryPermission
+    -Wl,--wrap=nvIoctl -Wl,--wrap=nvIoctl2 -Wl,--wrap=nvIoctl3
     -Wl,-Map=lswtcs.map)
 # rpmalloc as the process allocator (third_party/rpmalloc/rpmalloc_switch.c): per-thread caches instead
 # of newlib's single malloc lock, which serialised parallel shader builds. -DLSW_RPMALLOC=OFF = newlib.

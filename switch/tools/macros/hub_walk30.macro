@@ -1,0 +1,16 @@
+# Hub (Cantina spawn point): 30 s of walking in a square, for A/B frame-time runs with `usblink.py bench`
+# (fstat reset, run, percentiles). Same input both runs, so only the build/env differs. 2026-12-21.
+mark walk: forward
+stick L 0 1 3000
+stick L -1 0 3000
+stick L 0 -1 3000
+stick L 1 0 3000
+mark walk: second lap
+stick L 0 1 3000
+stick L -1 0 3000
+stick L 0 -1 3000
+stick L 1 0 3000
+mark walk: third lap
+stick L 0 1 3000
+stick L -1 0 3000
+mark walk: done

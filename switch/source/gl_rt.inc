@@ -391,6 +391,17 @@ Resolved* resolved_parent(uint32_t dest, uint32_t fmt, uint32_t tfmt, uint32_t r
 }
 // One recorded resolve: copy the source rectangle into the destination texture, then the clears.
 uint32_t g_resolves_done = 0;
+// Direct present (LSWTCS_DIRECTPRESENT, default on; =2 keeps the frontbuffer copy too; =0 off): the frame's resolve into the
+// frontbuffer the guest will present (full 1280x720, colour, 1:1) is blitted straight into the window, flipped, and the
+// present blit of the same pixels is skipped. Hub 2026-12-22 [GLGPU]: present 0.89 ms + the frontbuffer resolve ~0.6 ms a
+// frame of a 15-17 ms GPU frame. Nothing sampled the frontbuffer texture in the hub; =2 is the fallback if a scene does.
+uint32_t g_cur_swap_fb = 0;        // this replay's frame: the frontbuffer VdSwap will present (physical, 0 = unknown)
+bool g_presented_direct = false;   // this replay: the window already holds the frame
+HostTex g_direct_src;              // ... and this is the render target it came from (capture / held-frame source)
+static int direct_present_mode() {
+    static const int m = [] { const char* e = getenv("LSWTCS_DIRECTPRESENT"); return e ? int(strtol(e, nullptr, 0)) : 1; }();
+    return m;
+}
 void do_resolve(const LswGpuDrawRec& r, bool copy = true, bool clears = true) {
     uint32_t sx, sy; msaa_scale(r.surf_info, sx, sy);
     const bool depth_src = r.rs_src >= 4;
@@ -436,7 +447,32 @@ void do_resolve(const LswGpuDrawRec& r, bool copy = true, bool clears = true) {
                 if (g_gpuprof_frame)   // DIAG ([GLGPU] sampled replay): every resolve copy
                     printf("[GLGPU]   resolve -> %08X (%ux%u fmt %u) at %d,%d  %dx%d from %s RT fmt %u, mode %d%s %08X\n", r.rs_dest, dst->t.w, dst->t.h, dfmt,
                            r.rs_dest_x, dy, w, h, depth_src ? "depth" : "color", src->t.fmt, mode, yoff ? " into parent" : "", parent_base);
-                blit(src->t, dst->t, r.rs_dest_x, dy, w, h, x0 - r.rs_dest_x, y0 - dy, mode, int32_t(sx), int32_t(sy));
+                const bool direct = direct_present_mode() != 0 && g_cur_swap_fb && r.rs_dest == g_cur_swap_fb && !depth_src && mode == 0 &&
+                                    x0 == 0 && y0 == 0 && w == int32_t(kSceneW) && h == int32_t(kSceneH) && r.rs_dest_x == 0 && dy == 0;
+                {   // DIAG: why a frontbuffer resolve is not presented directly (first 5), and a count every 600 replays
+                    static uint64_t n_fb = 0, n_direct = 0; static int nl = 0;
+                    if (g_cur_swap_fb && r.rs_dest == g_cur_swap_fb) {
+                        ++n_fb; if (direct) ++n_direct;
+                        if (!direct && nl++ < 5) printf("[GLRT] frontbuffer resolve not direct: mode %d depth %d rect %d,%d %dx%d dest_x %d dy %d sx %u sy %u\n", mode, depth_src ? 1 : 0, x0, y0, w, h, r.rs_dest_x, dy, sx, sy);
+                        if ((n_fb % 600) == 1) printf("[GLRT] frontbuffer resolves %llu, presented directly %llu (mode %d)\n", (unsigned long long)n_fb, (unsigned long long)n_direct, direct_present_mode());
+                    } else if (!depth_src && w == int32_t(kSceneW) && h == int32_t(kSceneH)) {
+                        static int nl2 = 0;
+                        if (nl2++ < 5) printf("[GLRT] full-frame resolve dest %08X is not this frame's swap fb %08X (replay %llu)\n", r.rs_dest, g_cur_swap_fb, (unsigned long long)g_replays);
+                    }
+                }
+                if (direct) {
+                    glDisable(GL_SCISSOR_TEST);
+                    glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                    glBindFramebuffer(GL_READ_FRAMEBUFFER, single_fbo(src->t));
+                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+                    glBlitFramebuffer(0, 0, w, h, 0, GLint(kSceneH), w, GLint(kSceneH) - h, GL_COLOR_BUFFER_BIT, GL_NEAREST);   // rows flipped, as present_frame
+                    glBindFramebuffer(GL_FRAMEBUFFER, g_scene_fbo);
+                    glEnable(GL_SCISSOR_TEST);
+                    ++g_gl_epoch;
+                    g_presented_direct = true; g_direct_src = src->t;
+                }
+                if (!direct || direct_present_mode() == 2)
+                    blit(src->t, dst->t, r.rs_dest_x, dy, w, h, x0 - r.rs_dest_x, y0 - dy, mode, int32_t(sx), int32_t(sy));
                 dst->swap = r.rs_dest_swap != 0;
                 dst->frame = ++g_resolve_seq;
                 dst->vy0 = std::min<uint32_t>(dst->vy0, uint32_t(dy));

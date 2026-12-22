@@ -356,15 +356,54 @@ extern "C" void lsw_gpu_tile_state(const uint32_t* regs_in, uint32_t ps_writes_d
       sc.point_screen_diameter_to_ndc_radius[0] = 1.0f / std::max(viewport_info.xy_extent[0], uint32_t(1));
       sc.point_screen_diameter_to_ndc_radius[1] = 1.0f / std::max(viewport_info.xy_extent[1], uint32_t(1));
     }
+    // RB_ALPHA_REF may differ between tiles (the hub's main scene IB: tile 0 entered with 2/255, tile 1 with 0,
+    // 2026-12-22): it only reaches the shader through this constant, so the copy takes this tile's value.
+    sc.alpha_test_reference = regs.Get<float>(XE_GPU_REG_RB_ALPHA_REF);
   }
 }
 
 extern "C" uint32_t lsw_cb_skip_mask();   // kernel_stubs.cpp: constant blocks unchanged since the previous draw
+// CP split (kernel_stubs.cpp, LSWTCS_CPSPLIT=1): the walk resolves the shaders and the vertex ranges at the draw packet
+// (the microcode and the fetch constants as they are then); the record runs later from a replayed register file.
+extern "C" int lsw_gpu_split_capable(void) { return 1; }
+extern "C" void* lsw_gpu_resolve_shader(int pixel, const uint32_t* ucode_be, uint32_t dwords) {
+  if (!ucode_be || !dwords) return nullptr;
+  SpirvShader* s = get_shader(pixel ? xenos::ShaderType::kPixel : xenos::ShaderType::kVertex, ucode_be, dwords);
+  return (s && s->is_ucode_analyzed()) ? s : nullptr;
+}
+extern "C" uint32_t lsw_gpu_vfetch_ranges(const uint32_t* regs_in, void* vs_resolved, uint32_t* addr, uint32_t* size,
+                                          uint32_t max) {
+  const RegisterFile& regs = *reinterpret_cast<const RegisterFile*>(regs_in);
+  const SpirvShader* vs = static_cast<const SpirvShader*>(vs_resolved);
+  uint32_t n = 0;
+  const auto& cmv = vs->constant_register_map();
+  for (uint32_t i = 0; i < xe::countof(cmv.vertex_fetch_bitmap); ++i) {
+    uint32_t bits = cmv.vertex_fetch_bitmap[i], j;
+    while (xe::bit_scan_forward(bits, &j)) {
+      bits = xe::clear_lowest_bit(bits);
+      xenos::xe_gpu_vertex_fetch_t vf = regs.GetVertexFetch(i * 32 + j);
+      if (vf.type != xenos::FetchConstantType::kVertex) continue;
+      if (n < max) { addr[n] = vf.address << 2; size[n] = vf.size << 2; ++n; }
+    }
+  }
+  return n;
+}
+static int prepare_resolved(const uint32_t* regs_in, SpirvShader* vs, SpirvShader* ps, uint32_t index_endian, LswGpuDraw* out);
 extern "C" int lsw_gpu_prepare(const uint32_t* regs_in, const uint32_t* vs_ucode_be, uint32_t vs_dwords,
                                const uint32_t* ps_ucode_be, uint32_t ps_dwords, uint32_t index_endian,
                                uint32_t rt_width, uint32_t rt_height, LswGpuDraw* out) {
   (void)rt_width; (void)rt_height;
   if (!regs_in || !vs_ucode_be || !vs_dwords || !out) return 0;
+  SpirvShader* vs = get_shader(xenos::ShaderType::kVertex, vs_ucode_be, vs_dwords);
+  if (!vs || !vs->is_ucode_analyzed()) return 0;
+  SpirvShader* ps = (ps_ucode_be && ps_dwords) ? get_shader(xenos::ShaderType::kPixel, ps_ucode_be, ps_dwords) : nullptr;
+  return prepare_resolved(regs_in, vs, ps, index_endian, out);
+}
+extern "C" int lsw_gpu_prepare_resolved(const uint32_t* regs_in, void* vs, void* ps, uint32_t index_endian, LswGpuDraw* out) {
+  if (!regs_in || !vs || !out) return 0;
+  return prepare_resolved(regs_in, static_cast<SpirvShader*>(vs), static_cast<SpirvShader*>(ps), index_endian, out);
+}
+static int prepare_resolved(const uint32_t* regs_in, SpirvShader* vs, SpirvShader* ps, uint32_t index_endian, LswGpuDraw* out) {
   Bridge& b = bridge();
   static_assert(std::is_standard_layout_v<RegisterFile> &&
                     sizeof(RegisterFile) == sizeof(uint32_t) * RegisterFile::kRegisterCount,
@@ -378,14 +417,10 @@ extern "C" int lsw_gpu_prepare(const uint32_t* regs_in, const uint32_t* vs_ucode
   out->vs_tex_count = out->ps_tex_count = out->vs_smp_count = out->ps_smp_count = 0;
   std::memset(&out->viewport, 0, sizeof(*out) - offsetof(LswGpuDraw, viewport));
 
-  SpirvShader* vs = get_shader(xenos::ShaderType::kVertex, vs_ucode_be, vs_dwords);
-  if (!vs || !vs->is_ucode_analyzed()) return 0;
   const bool primitive_polygonal = draw_util::IsPrimitivePolygonal(regs);
-  SpirvShader* ps = nullptr;
-  if (ps_ucode_be && ps_dwords && draw_util::IsRasterizationPotentiallyDone(regs, primitive_polygonal)) {
-    ps = get_shader(xenos::ShaderType::kPixel, ps_ucode_be, ps_dwords);
-    if (ps && !draw_util::IsPixelShaderNeededWithRasterization(*ps, regs)) ps = nullptr;
-  }
+  if (ps && !(draw_util::IsRasterizationPotentiallyDone(regs, primitive_polygonal) &&
+              draw_util::IsPixelShaderNeededWithRasterization(*ps, regs)))
+    ps = nullptr;
   pm(PP_SHADERS);
   const reg::RB_DEPTHCONTROL normalized_depth_control = draw_util::GetNormalizedDepthControl(regs);
   const auto prim_type = regs.Get<reg::VGT_DRAW_INITIATOR>().prim_type;
@@ -423,10 +458,21 @@ extern "C" int lsw_gpu_prepare(const uint32_t* regs_in, const uint32_t* vs_ucode
       ps_mod.pixel.param_gen_interpolator = ps_param_gen_pos;
       ps_mod.pixel.param_gen_point = uint32_t(prim_type == xenos::PrimitiveType::kPointList);
     }
-    // No early-fragment-tests hint (Vulkan sets it when the shader neither kills nor writes depth and
-    // coverage does not depend on alpha): exactly when Maxwell already runs depth tests early on its
-    // own, and with the hint every such pixel shader was a second program (twice the compile).
-    ps_mod.pixel.depth_stencil_mode = SpirvShaderTranslator::Modification::DepthStencilMode::kNoModifiers;
+    // Early-fragment-tests hint (LSWTCS_EARLYZ, 2026-12-22), the D3D12 / PC-bridge rule: the shader neither
+    // kills nor writes depth and coverage does not depend on alpha (no alpha test, no alpha-to-mask). Without
+    // it every FBO pixel shader declares gl_SampleMask (the runtime alpha-to-mask path), and a sample-mask
+    // output makes Maxwell run the depth test after the shader: no early-Z for a whole hub frame. With the
+    // hint the translator declares no sample mask and the driver tests + writes depth before shading. A shader
+    // drawn both with and without alpha test is two programs (glcache keeps both after the first compile).
+    {
+      static const bool early_z = [] { const char* e = getenv("LSWTCS_EARLYZ"); return e && e[0] == '1'; }();
+      using DepthStencilMode = SpirvShaderTranslator::Modification::DepthStencilMode;
+      ps_mod.pixel.depth_stencil_mode =
+          (early_z && ps->implicit_early_z_write_allowed() &&
+           (!ps->writes_color_target(0) || !draw_util::DoesCoverageDependOnAlpha(regs.Get<reg::RB_COLORCONTROL>())))
+              ? DepthStencilMode::kEarlyHint
+              : DepthStencilMode::kNoModifiers;
+    }
     ps_mod.pixel.rt0_blend_rgb_factor_for_premult = xenos::BlendFactor::kOne;
     ps_mod.pixel.rt0_blend_a_factor_for_premult = xenos::BlendFactor::kOne;
     if (ps->writes_color_target(0)) {
@@ -461,6 +507,9 @@ extern "C" int lsw_gpu_prepare(const uint32_t* regs_in, const uint32_t* vs_ucode
     out->ps_writes_depth = ps->writes_depth() ? 1 : 0;
     out->ps_color_targets = ps->writes_color_targets();
   }
+  // Null draws: the hub's 72 one-vertex point draws a frame have a VS with no vertex fetch, no texture fetch and no
+  // memexport (gl_Position is a constant) and no pixel shader ([GLGPU] points 0.5 ms, 2026-12-22).
+  out->vs_null = (vs->vertex_bindings().empty() && vs->texture_bindings().empty() && vs->memexport_eM_written() == 0) ? 1u : 0u;
   out->primitive_polygonal = primitive_polygonal ? 1 : 0;
   // Geometry shader key bits (VulkanPipelineCache::GetGeometryShaderKey without the type, which the
   // recorder passes separately): interpolator count 2-6, user clip planes 7, cull 8, vertex kill 9,

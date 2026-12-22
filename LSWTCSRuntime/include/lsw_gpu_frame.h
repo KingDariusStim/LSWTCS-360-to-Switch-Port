@@ -152,6 +152,8 @@ enum { GP_WALK, GP_RECORD, GP_PREPARE, GP_VCOPY, GP_REPLAY, GP_SHMHASH, GP_PRESE
        GP_N_PAGEHASH, GP_N_EPOCH, GP_N_REHASH, GP_N_MIDCHANGE, GP_N_EPOCH_ISR,
        GP_N_MID_WALK, GP_N_MID_ISR, GP_N_MID_DRAIN,   // mid-frame page changes by epoch source (same order as src 0/1/2)
        GP_N_PAGESKIP, GP_CPWAIT, GP_N_CPWAIT, GP_CPTURN, GP_N_IRQ, GP_N_IB, GP_IB_DWORDS, GP_N_IB_REPEAT, GP_N_CBSKIP,   // guest time blocked on the CP thread (fence/phase/ring hooks), and how often                                 // long-static pages not hashed this frame (LSWTCS_VHASH_PERIOD)
+       GP_N_PWHIT, GP_N_PWPROT, GP_N_PWUPLOAD, GP_N_PWDIRTY,
+       GP_P1_SHADERS, GP_P1_IDX,   // CP split pass 1: shader resolution, index snapshots (the vertex ranges are GP_VCOPY)   // page write-watch (LSWTCS_PAGEWATCH): page checks answered without a read, pages made read-only, re-uploads after a residency reset, faulted pages copied
        GP_COUNT };   // GP_N_*: counts, not ns
 extern "C" uint64_t g_gpuprof[GP_COUNT];
 #ifdef __SWITCH__

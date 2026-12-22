@@ -45,6 +45,8 @@ struct LswGpuDraw {
   uint32_t scissor[4];     // x, y, w, h
   uint32_t primitive_polygonal;
   uint32_t ps_writes_depth;
+  uint32_t vs_null;   // the VS fetches nothing and exports nothing (a constant position): with no PS and no depth /
+                      // stencil write the draw cannot reach memory, and the record drops it (kernel_stubs.cpp)
   uint32_t ps_color_targets;   // bit i: the pixel shader writes oC<i>
   // Geometry shader key bits (interpolator count, clip planes, kill, point size/coords) for
   // primitive types D3D12 lacks; combine with the type in lsw_gpu_geometry_shader.

@@ -187,6 +187,53 @@ struct NetQosJob { uint32_t qos, count, event; uint64_t due_ms; };
 
 static std::mutex g_net_mtx;
 static std::unordered_map<uint32_t, NetSock> g_net_socks;
+// Receive proxy (2026-12-22). The game polls its non-blocking UDP socket every frame (recvfrom, FIONREAD, zero-timeout
+// select) and each poll was a bsd IPC on core 0 (bsdRecvFrom: 4.5 % of the main thread's hub samples, all answering
+// "nothing there"; a readiness cache that only skipped polls after an empty one hardly ever engaged, the socket reads
+// as readable while an ICMP error sits on it). net_worker owns every datagram socket's receive side: poll wakes it
+// when data arrives, it reads the datagrams into a per-socket queue, and the guest's receive calls take from the queue
+// without an IPC. Overlapped receives and FD_READ events are served from the queue too; blocking receives and selects
+// wait on it. LSWTCS_NETPROXY=0: receive straight from the socket, as before.
+struct NetDgram { uint32_t ip; uint16_t port; std::vector<uint8_t> data; };
+struct NetRxQ { std::deque<NetDgram> q; uint32_t bytes = 0; };
+static std::mutex g_net_rx_mtx;
+static std::condition_variable g_net_rx_cv;
+static std::unordered_map<uint32_t, NetRxQ> g_net_rx;   // by guest socket id, datagram sockets only
+static std::atomic<uint64_t> g_net_rx_nowait{0}, g_net_rx_pkts{0};
+static bool net_proxy_on() { static int on = -1; if (on < 0) { const char* e = getenv("LSWTCS_NETPROXY"); on = (e && e[0] == '0') ? 0 : 1; } return on != 0; }
+static inline bool net_proxied(const NetSock& s) { return net_proxy_on() && !s.stream; }
+static size_t net_rx_count(uint32_t sid) {
+    std::lock_guard<std::mutex> lk(g_net_rx_mtx);
+    auto it = g_net_rx.find(sid); return it == g_net_rx.end() ? 0 : it->second.q.size();
+}
+static uint32_t net_rx_first_size(uint32_t sid) {
+    std::lock_guard<std::mutex> lk(g_net_rx_mtx);
+    auto it = g_net_rx.find(sid); return (it == g_net_rx.end() || it->second.q.empty()) ? 0u : (uint32_t)it->second.q.front().data.size();
+}
+// Takes the first datagram: bytes copied (the host receive truncated silently too), or -1 when the queue is empty.
+static int net_rx_pop(uint32_t sid, uint8_t* dst, uint32_t len, uint32_t* ip, uint16_t* port) {
+    std::lock_guard<std::mutex> lk(g_net_rx_mtx);
+    auto it = g_net_rx.find(sid);
+    if (it == g_net_rx.end() || it->second.q.empty()) return -1;
+    NetDgram& d = it->second.q.front();
+    const uint32_t n = std::min<uint32_t>(len, (uint32_t)d.data.size());
+    if (n) memcpy(dst, d.data.data(), n);
+    if (ip) *ip = d.ip;
+    if (port) *port = d.port;
+    it->second.bytes -= (uint32_t)d.data.size();
+    it->second.q.pop_front();
+    return (int)n;
+}
+static void net_rx_push(uint32_t sid, uint32_t ip, uint16_t port, const uint8_t* p, int n) {
+    std::lock_guard<std::mutex> lk(g_net_rx_mtx);
+    NetRxQ& q = g_net_rx[sid];
+    if (q.q.size() >= 512 || q.bytes > (4u << 20)) { static int nl = 0; if (nl++ < 10) NETEV("[NET] receive queue of socket %X full: datagram dropped\n", sid); return; }
+    q.q.push_back(NetDgram{ip, port, std::vector<uint8_t>(p, p + n)}); q.bytes += (uint32_t)n;
+}
+static void net_rx_close(uint32_t sid) {
+    { std::lock_guard<std::mutex> lk(g_net_rx_mtx); g_net_rx.erase(sid); }
+    g_net_rx_cv.notify_all();
+}
 static uint32_t g_net_next_sock = 0x100;
 static std::unordered_map<uint32_t, NetSession> g_net_sessions;   // by handle
 static uint32_t g_net_next_session = 0x5E550001u;
@@ -364,16 +411,18 @@ static void net_write_sockaddr(uint32_t sa, uint32_t lenp, uint32_t ip, uint16_t
     if (ngp(sa)) { nzero(sa, 16); nw16(sa, 2); nw16(sa + 2, net_guest_port(port)); nw32(sa + 4, ip); }
     if (ngp(lenp)) nw32(lenp, 16);
 }
+extern "C" __attribute__((weak)) void lsw_net_worker_setup() {}   // Switch: core / priority (platform_switch.cpp)
 static void net_worker() {
+    lsw_net_worker_setup();
     static uint8_t buf[65536];
     uint64_t last_beacon = 0;
     for (;;) {
         std::vector<long long> socks; std::vector<short> ev, rev;
-        std::vector<NetPendingRecv> pend; std::vector<std::pair<long long, NetSock>> evsel;
+        std::vector<NetPendingRecv> pend; std::vector<std::pair<uint32_t, NetSock>> evsel;   // (guest socket, socket)
         {
             std::lock_guard<std::mutex> lk(g_net_mtx);
             pend = g_net_pending;
-            for (auto& kv : g_net_socks) if (kv.second.ev_handle && (kv.second.ev_mask & 1)) evsel.emplace_back(kv.second.h, kv.second);
+            for (auto& kv : g_net_socks) if (kv.second.ev_handle && (kv.second.ev_mask & 1)) evsel.emplace_back(kv.first, kv.second);
         }
         if (g_net_disc >= 0) { socks.push_back(g_net_disc); ev.push_back(1); }
         std::vector<std::pair<NetPendingRecv, long long>> pend_h;   // with the host socket, fixed for this round
@@ -384,10 +433,38 @@ static void net_worker() {
                 if (it != g_net_socks.end()) { pend_h.emplace_back(pr, it->second.h); socks.push_back(it->second.h); ev.push_back(1); }
             }
         }
-        for (auto& e : evsel) { socks.push_back(e.first); ev.push_back(1); }
+        for (auto& e : evsel) { socks.push_back(e.second.h); ev.push_back(1); }
+        std::vector<uint32_t> rdsel;   // receive proxy: every datagram socket (a host fd may appear twice in the set; poll allows it)
+        {
+            std::lock_guard<std::mutex> lk(g_net_mtx);
+            for (auto& kv : g_net_socks) if (kv.second.h >= 0 && net_proxied(kv.second)) { rdsel.push_back(kv.first); socks.push_back(kv.second.h); ev.push_back(1); }
+        }
         rev.assign(socks.size(), 0);
         int r = lswnet_poll((int)socks.size(), socks.data(), ev.data(), rev.data(), 4);
         if (r < 0 || socks.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        {   // receive proxy first: what arrived goes into the sockets' queues, which the pending receives and events below read
+            size_t kr = socks.size() - rdsel.size();
+            bool pushed = false;
+            for (uint32_t sid : rdsel) {
+                const bool ready = r > 0 && kr < rev.size() && (rev[kr] & 5);
+                ++kr;
+                if (!ready) continue;
+                long long h = -1;
+                { std::lock_guard<std::mutex> lk(g_net_mtx); auto it = g_net_socks.find(sid); if (it != g_net_socks.end()) h = it->second.h; }
+                if (h < 0) continue;
+                for (int i = 0; i < 64; ++i) {
+                    uint32_t ip = 0; uint16_t port = 0;
+                    int n = lswnet_recvfrom(h, buf, sizeof buf, &ip, &port);
+                    if (n < 0) {
+                        const int e = lswnet_last_error();
+                        if (e != 10035) { static int nl = 0; if (nl++ < 10) NETEV("[NET] socket %X: receive error %d (the proxy drops it)\n", sid, e); }
+                        break;
+                    }
+                    net_rx_push(sid, ip, port, buf, n); pushed = true; g_net_rx_pkts.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            if (pushed) g_net_rx_cv.notify_all();
+        }
         size_t k = 0;
         if (g_net_disc >= 0) {
             if (r > 0 && (rev[k] & 1)) {
@@ -405,17 +482,18 @@ static void net_worker() {
             const NetPendingRecv& pr = ph.first;
             bool ready = r > 0 && k < rev.size() && (rev[k] & 5);
             ++k;
-            if (!ready) continue;
-            long long h = ph.second; bool stream = false;
+            long long h = ph.second; bool stream = false, proxied = false;
             {
                 std::lock_guard<std::mutex> lk(g_net_mtx);
                 auto it = g_net_socks.find(pr.sock);
                 if (it == g_net_socks.end() || it->second.h != h) continue;   // closed this round
-                stream = it->second.stream;
+                stream = it->second.stream; proxied = net_proxied(it->second);
             }
+            if (proxied) ready = net_rx_count(pr.sock) > 0;
+            if (!ready) continue;
             uint32_t ip = 0; uint16_t port = 0;
-            int n = lswnet_recvfrom(h, buf, sizeof buf, &ip, &port);
-            if (n < 0 && lswnet_last_error() == 10035) continue;
+            int n = proxied ? net_rx_pop(pr.sock, buf, sizeof buf, &ip, &port) : lswnet_recvfrom(h, buf, sizeof buf, &ip, &port);
+            if (n < 0 && (proxied || lswnet_last_error() == 10035)) continue;
             {
                 std::lock_guard<std::mutex> lk(g_net_mtx);   // still pending? (WSACancelOverlappedIO / closesocket)
                 auto it = std::find_if(g_net_pending.begin(), g_net_pending.end(), [&](const NetPendingRecv& q) { return q.ovl == pr.ovl; });
@@ -437,6 +515,7 @@ static void net_worker() {
         for (auto& e : evsel) {
             bool ready = r > 0 && k < rev.size() && (rev[k] & 1);
             ++k;
+            if (net_proxied(e.second)) ready = net_rx_count(e.first) > 0;
             if (ready) { HANDLE h = kobj_get(e.second.ev_handle); if (h) SetEvent(h); }
         }
         // QoS lookups complete shortly after the call (some titles treat count_pending == 0 on return as a
@@ -1134,6 +1213,21 @@ static bool net_wait(long long h, short ev, int timeout_ms) {
         if (net_now_ms() >= end) return false;
     }
 }
+// Receive proxy: wait until the socket's queue holds a datagram, at most timeout_ms (-1 forever); false on timeout / close.
+static bool net_rx_wait(uint32_t sid, int timeout_ms) {
+    GilYield y;
+    const uint64_t end = timeout_ms < 0 ? ~0ull : net_now_ms() + (uint64_t)timeout_ms;
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(g_net_rx_mtx);
+            auto it = g_net_rx.find(sid);
+            if (it != g_net_rx.end() && !it->second.q.empty()) return true;
+            g_net_rx_cv.wait_for(lk, std::chrono::milliseconds(20));
+        }
+        NetSock s; if (!net_sock_get(sid, s)) return false;
+        if (net_now_ms() >= end) return false;
+    }
+}
 static bool net_read_sockaddr(uint32_t sa, uint32_t* ip, uint16_t* port) {
     if (!ngp(sa)) return false;
     *port = net_host_port(nr16(sa + 2)); *ip = nr32(sa + 4);
@@ -1167,6 +1261,7 @@ PPC_FUNC(__imp__NetDll_closesocket) {
         for (auto p = g_net_pending.begin(); p != g_net_pending.end();) { if (p->sock == ctx.r4.u32) { ovls.push_back(p->ovl); p = g_net_pending.erase(p); } else ++p; }
     }
     for (uint32_t o : ovls) net_complete_wsa_ovl(o, 995, 0);   // WSA_OPERATION_ABORTED
+    net_rx_close(ctx.r4.u32);
     lswnet_close(s.h);
     ctx.r3.u32 = 0;
 }
@@ -1251,7 +1346,7 @@ PPC_FUNC(__imp__NetDll_ioctlsocket) {
     if (ctx.r5.u32 == 0x8004667Eu) {
         std::lock_guard<std::mutex> lk(g_net_mtx); g_net_socks[ctx.r4.u32].guest_nb = ngp(ctx.r6.u32) && nr32(ctx.r6.u32) != 0;
     } else if (ctx.r5.u32 == 0x4004667Fu) {
-        int n = lswnet_pending(s.h);
+        int n = net_proxied(s) ? (int)net_rx_first_size(ctx.r4.u32) : lswnet_pending(s.h);
         if (ngp(ctx.r6.u32)) nw32(ctx.r6.u32, n > 0 ? (uint32_t)n : 0u);
     } else { net_set_err(10022); ctx.r3.u32 = kSockErr; return; }
     ctx.r3.u32 = 0;
@@ -1274,6 +1369,18 @@ PPC_FUNC(__imp__NetDll_getpeername) {
 }
 // One receive, honouring guest blocking mode. Returns bytes, or -1 with t_net_err set.
 static int net_recv_one(uint32_t sid, const NetSock& s, uint8_t* dst, uint32_t len, uint32_t* ip, uint16_t* port) {
+    if (net_proxied(s)) {   // receive proxy: from the queue net_worker fills, no IPC on this thread
+        for (;;) {
+            int n = net_rx_pop(sid, dst, len, ip, port);
+            if (n >= 0) return n;
+            if (s.guest_nb) {
+                const uint64_t k = g_net_rx_nowait.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (k == 1 || k == 100000 || k == 1000000) NETEV("[NET] receive proxy: %llu empty polls answered without an IPC, %llu datagrams queued so far\n", (unsigned long long)k, (unsigned long long)g_net_rx_pkts.load());
+                net_set_err(10035); return -1;
+            }
+            if (!net_rx_wait(sid, s.rcv_timeout_ms ? (int)s.rcv_timeout_ms : -1)) { NetSock again; net_set_err(net_sock_get(sid, again) ? 10060 : 10038); return -1; }
+        }
+    }
     for (;;) {
         int n = lswnet_recvfrom(s.h, dst, (int)len, ip, port);
         if (n >= 0) return n;
@@ -1335,30 +1442,42 @@ PPC_FUNC(__imp__NetDll_sendto) {   // (caller, s, buf, len, flags, sockaddr* r8,
 PPC_FUNC(__imp__NetDll_select) {
     PPC_FUNC_PROLOGUE(); NET_LEGACY("select");
     uint32_t sets[3] = {ctx.r5.u32, ctx.r6.u32, ctx.r7.u32};
-    std::vector<long long> hs; std::vector<short> ev; std::vector<std::pair<int, uint32_t>> who;   // (set, guest handle)
+    // Proxied (datagram) sockets are answered from their receive queues (read set; a datagram socket is always writable,
+    // never exceptional); the rest are polled. A zero-timeout select over proxied sockets alone makes no IPC.
+    struct Sel { int set; uint32_t g; int hidx; bool proxied; };
+    std::vector<long long> hs; std::vector<short> ev; std::vector<Sel> who;
     for (int k = 0; k < 3; ++k) {
         if (!ngp(sets[k])) continue;
         uint32_t c = std::min(nr32(sets[k]), 64u);
         for (uint32_t i = 0; i < c; ++i) {
             uint32_t g = nr32(sets[k] + 4 + i * 4); NetSock s;
             if (!net_sock_get(g, s)) { net_set_err(10038); ctx.r3.u32 = kSockErr; return; }
-            hs.push_back(s.h); ev.push_back(k == 0 ? 1 : k == 1 ? 2 : 4); who.emplace_back(k, g);
+            if (net_proxied(s)) { who.push_back({k, g, -1, true}); continue; }
+            hs.push_back(s.h); ev.push_back(k == 0 ? 1 : k == 1 ? 2 : 4); who.push_back({k, g, (int)hs.size() - 1, false});
         }
     }
     int timeout = -1;
     if (ngp(ctx.r8.u32)) timeout = (int)(nr32(ctx.r8.u32) * 1000u + nr32(ctx.r8.u32 + 4) / 1000u);
     std::vector<short> rev(hs.size(), 0);
-    int r = lswnet_poll((int)hs.size(), hs.data(), ev.data(), rev.data(), 0);
-    if (r == 0 && timeout != 0) {
+    auto ready_of = [&](const Sel& w) -> bool {
+        if (w.proxied) return w.set == 0 ? net_rx_count(w.g) > 0 : w.set == 1;
+        return (rev[w.hidx] & ev[w.hidx]) || (w.set == 0 && (rev[w.hidx] & 4));
+    };
+    auto any_ready = [&]() { for (const Sel& w : who) if (ready_of(w)) return true; return false; };
+    int r = hs.empty() ? 0 : lswnet_poll((int)hs.size(), hs.data(), ev.data(), rev.data(), 0);
+    if (r >= 0 && !any_ready() && timeout != 0) {
         GilYield y;
         uint64_t end = timeout < 0 ? ~0ull : net_now_ms() + (uint64_t)timeout;
-        do { r = lswnet_poll((int)hs.size(), hs.data(), ev.data(), rev.data(), 20); } while (r == 0 && net_now_ms() < end);
+        do {
+            if (hs.empty()) { std::unique_lock<std::mutex> lk(g_net_rx_mtx); g_net_rx_cv.wait_for(lk, std::chrono::milliseconds(20)); }
+            else { r = lswnet_poll((int)hs.size(), hs.data(), ev.data(), rev.data(), 20); if (r < 0) break; }
+        } while (!any_ready() && net_now_ms() < end);
     }
     if (r < 0) { net_set_err((uint32_t)lswnet_last_error()); ctx.r3.u32 = kSockErr; return; }
     uint32_t cnt[3] = {0, 0, 0}, total = 0;
     for (size_t i = 0; i < who.size(); ++i) {
-        int k = who[i].first;
-        if (rev[i] & ev[i] || (k == 0 && (rev[i] & 4))) { nw32(sets[k] + 4 + cnt[k] * 4, who[i].second); cnt[k]++; total++; }
+        int k = who[i].set;
+        if (ready_of(who[i])) { nw32(sets[k] + 4 + cnt[k] * 4, who[i].g); cnt[k]++; total++; }
     }
     for (int k = 0; k < 3; ++k) if (ngp(sets[k])) nw32(sets[k], cnt[k]);
     ctx.r3.u32 = total;

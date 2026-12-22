@@ -1,0 +1,4 @@
+# Hub (Cantina spawn point): 45 s standing still, for A/B frame-time runs with `usblink.py bench`. 2026-12-22.
+mark idle: start
+wait 45000
+mark idle: done

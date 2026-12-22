@@ -122,6 +122,9 @@ class Link:
 
     def cmd(self, line, wait=True, timeout=30.0):
         self.resp_event.clear()
+        self.resps.clear()   # a reply that arrived after an earlier command timed out (the open-time ping while the
+                             # console flushes a full log ring) must not be taken for this command's answer: that made
+                             # `deploy` read "pong" as the put reply and give up (2026-12-21)
         try:
             self.send(T_CMD, line.encode())
         except usb.core.USBError as e:

@@ -467,7 +467,9 @@ void writer_main() {
 // silent), and the log is what tells what happened.
 void sync_main() {
     g_link_threads[2] = threadGetCurHandle();
-    pin(2, 0x2D);
+    // LSWTCS_LINKSYNC_CORE: A/B for the CP thread's late wake-ups (core 2, 2026-12-22): the SD writes from here are the
+    // 4-11 ms IPCs seen completing on core 2 ([CPTRACE] Q) while the CP's 250 us sleeps came back 1-6 ms late.
+    { const char* e = getenv("LSWTCS_LINKSYNC_CORE"); pin(e ? int(strtol(e, nullptr, 0)) : 2, 0x2D); }
     int tick = 0;
     for (;;) {
         svcSleepThread(100000000ll);

@@ -159,8 +159,29 @@ where a "futile" wait had been skipped). The rules that hold:
   Recovering the cost: the hash was not compute-bound. Swapping XXH3 for the CRC32C instructions changed nothing
   (3.1 -> 2.8 ms): reading ~4.5 MB of cold guest memory from one core while the GPU saturates DRAM runs at 1.6 GB/s,
   latency-bound. A streaming software prefetch 1 KB ahead (`PRFM PLDL1STRM`, LSWTCS_VHASH_PF, default 1024) brought
-  it to 2.4 ms and the hub back to 52.9 fps. The real fix is a write watch (page protection + fault handler), which
-  would also remove the remaining 2.4 ms; it needs libnx exception-resume and protectable guest mappings, untested.
+  it to 2.4 ms and the hub back to 52.9 fps. The real fix is the page write-watch below, which reads nothing.
+- Page write-watch (`LSWTCS_PAGEWATCH=1`, 2026-12-21, verified on hardware the same evening: hub idle 48.7 -> 54.0 fps
+  in a same-env A/B, CP record 7 -> 4.5 ms, ~2,600-3,100 pages read-only, faults 0-0.2 per frame, 4 us in the
+  handler, logs in `switch/hwlogs/run_20261221_pagewatch/`): a vertex/index page unchanged
+  for 8 frames (16, 32, ... after each fault it caused) is made read-only with `svcSetMemoryPermission`; the guest's
+  first store into it is a data abort, our exception entry marks the page dirty, makes it writable and re-executes
+  the store; the CP thread copies the page at its next reference and hashes it per frame again until it is stable.
+  Three facts from the kernel source made it possible (mesosphere `kern_k_memory_block.hpp`,
+  `kern_k_page_table_base.cpp`, `kern_exception_handlers.cpp`): (1) only Normal, CodeData and AliasCodeData memory
+  accept `svcSetMemoryPermission`, so the 512 MB guest range is now mapped with `svcMapProcessCodeMemory` +
+  `svcSetProcessMemoryPermission(RW)` (-> AliasCodeData) instead of code memory (GeneratedCode refuses it;
+  `LSWTCS_ALIASMAP=0` restores the old mapping; needs hbloader's process handle, `envGetOwnProcessHandle`); (2) the
+  kernel writes the exception frame into the process-local region and `svcReturnFromException(0)` restores x0-x8,
+  lr, sp, pc from there, so an entry that leaves the frame alone and preserves x9-x28/q0-q31 resumes the faulting
+  store (libnx's weak `__libnx_exception_entry` is replaced in `platform_switch.cpp`; the libnx sequence is kept as
+  the crash path); (3) one user exception runs at a time per process, so one exception stack is safe. The first
+  protected page runs a self-test (`[PAGEWATCH] self-test passed/FAILED`); without a fault the watch turns itself
+  off and hashing stays. `[GPUPROF] write-watch:` reports read-only pages, checks answered without a read, faults
+  per frame and handler time. `LSWTCS_PAGEWATCH_MAX` (default 4096 pages) caps the read-only pages: every isolated
+  one splits kernel memory blocks (an application has ~20,000). Expected: vhash+copy 2.4 -> ~0.3 ms on the CP
+  thread; the price is one fault (measured 4 us, on the writing thread, usually core 0) per page that goes from
+  static to written, which the per-page backoff keeps rare for ring-written particle pages (0-0.2 faults per frame
+  in the hub, 2 per frame during the hub load).
 - Argument/stack registers as locals in the recompiled code (`tools/pass_arg_locals.py`, earlier): main thread -7 %.
 - rpmalloc: `_rpmalloc_spin` yields (`svcSleepThread(0)` class) instead of spinning. With a lower-priority compile
   worker on the same core holding the lock, the spinning guest thread never let it run: a priority-inversion deadlock
@@ -219,6 +240,11 @@ same-size flipped `glBlitFramebuffer` (0.9 ms of GPU, GL_LINEAR -> GL_NEAREST ma
 
 ## 4. What is left between here and a locked 60 (ranked)
 
+> 2026-12-22 update: see `HANDOFF_2026-12-22_60fps.md`. The CP split, the kick hook, the discovery that a thread
+> waiting inside nvservices makes its core unusable for the CP thread (hence `LSWTCS_GLTHREAD=0`), the tile-skip
+> register exemptions and the direct present moved the hub from 52.9 to 56.7-57.0 fps; the GPU (16.8-17.2 ms,
+> ~8 ms of it full-screen pixel passes) is now the wall. Item 1 below (EMC clock) stays the user's decision.
+
 1. Memory clock. EMC 1331 -> 1600 MHz (stock docked rate) is +20 % bandwidth on a bandwidth-bound frame; the console
    already runs CPU 1581 / GPU 768 (sys-clk or similar). `LSWTCS_CLK_EMC=1600` (also `_GPU`, `_CPU`, in MHz) asks
    clkrst for it at boot (opt-in, `platform_switch.cpp lsw_clocks_setup`; `[NX] clocks` lines report what the system
@@ -232,8 +258,9 @@ same-size flipped `glBlitFramebuffer` (0.9 ms of GPU, GL_LINEAR -> GL_NEAREST ma
    The alpha-to-mask `gl_SampleMask` write Xenia's translator emits in every pixel shader forces late depth on
    NVIDIA; a variant without it for draws whose RB_COLORCONTROL has alpha-to-mask off would restore early-Z.
 4. CPU chain, once the GPU is under budget: main 13 ms + the honest present-throttle round (2.3-3 ms) + the render
-   worker's kick latency. Levers: CP record cost (memcmp of 4 KB float blocks when dirty, XXH3 page hashes, memset of
-   the 4 KB zero padding of 256-entry blocks), main-thread guest code (`LSWTCS_SAMPLEPROF=1` + `nxprof.py --id 0`).
+   worker's kick latency. Levers: CP record cost after the page write-watch (§2.4, done: record ~4.5 ms, of which
+   prepare 2.2), memcmp of 4 KB float blocks when dirty, memset of the 4 KB zero padding of 256-entry blocks,
+   main-thread guest code (`LSWTCS_SAMPLEPROF=1` + `nxprof.py --id 0`).
 5. Levels and cutscenes have their own GPU profile (Negotiations start was 34 ms of GPU in October); repeat §3.1 there
    with the bench macros before claiming 60 anywhere but the hub.
 
@@ -337,6 +364,9 @@ button names are Switch names; the position mapping applies, so `press B` is the
 | LSWTCS_CPTHREAD=1 | the CP thread (§2.2); `LSWTCS_CPTHREAD_CORE/PRIO`, `LSWTCS_CPTHREAD_THROTTLE=0` (unsafe skip, A/B only) | |
 | LSWTCS_FRAMELOG=0 / 1 | per-frame log to the SD | SD writes |
 | LSWTCS_CLK_CPU/GPU/EMC=<MHz> | clkrst requests at boot, `[NX] clocks` reports | heat |
+| LSWTCS_PAGEWATCH=1 | page write-watch instead of per-frame vertex hashing (§2.4): `[PAGEWATCH]` self-test, `[GPUPROF] write-watch:` | a fault per newly written static page |
+| LSWTCS_PAGEWATCH_MAX=<pages> | cap on read-only pages (default 4096) | kernel memory blocks |
+| LSWTCS_ALIASMAP=0 | 512 MB guest range as code memory again (no write-watch possible) | |
 
 Sched ids: 0 main, 1 audio render (827DB318), 6 game render worker (822D2AB0); the CP thread's id is printed in
 `[CP] thread running`. Core map: guest threads core 0; render thread, XMA worker, USB threads core 1; CP thread,
