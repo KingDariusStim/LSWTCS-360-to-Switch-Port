@@ -286,7 +286,7 @@ uint64_t g_driver_hash = 0;
 constexpr uint32_t kProgMagic = 0x5057534Cu, kProgVersion = 1;   // "LSWP" binary file
 constexpr uint32_t kSrcMagic = 0x5357534Cu;                        // "LSWS" source file
 
-struct ProgSources { std::string vs, ps, gs; };   // ps/gs empty = none
+struct ProgSources { std::string vs, ps, gs; bool save = false; };   // ps/gs empty = none; save = new this session, write it to the program list
 enum ProgState : uint8_t { kProgQueued, kProgReady, kProgFailed };
 // builder: -1 = queued, 0/1 = the compile worker building it, 2 = the render thread; t_start = when it was taken.
 struct ProgEntry { ProgState state = kProgQueued; GLuint prog = 0; bool requested = false; int8_t builder = -1; uint64_t t_start = 0; };
@@ -336,6 +336,15 @@ bool prog_wait_mode() {
 bool prog_list_on() {
     static const bool on = env_on("LSWTCS_GLPROGLIST", true);
     return on;
+}
+// Where a newly seen shader set is written to the program list. 1 (default) = the compile worker, after it built the
+// program; 2 = the render thread, in program(), the behaviour until 2026-12-22; 0 = never (the boot queue still loads).
+// The render-thread write was a first-sight stutter of its own: fopen/fwrite/rename plus a stat() per new set, each a
+// linear scan of a 1300-entry FAT directory through the FS service, 24 new sets in one frame = ~1.3 s of "program=" time
+// that the 40 ms compile budget could not bound (level entry, 2026-12-22 evening).
+int prog_save_mode() {
+    static const int mode = [] { const char* e = getenv("LSWTCS_GLPROGSAVE"); return e ? atoi(e) : 1; }();
+    return mode;
 }
 
 uint64_t program_cache_key(const ProgSources& s) {
@@ -584,6 +593,7 @@ void compile_worker_main(int index) {
         else {
             prog = program_build(job.first, job.second);
             if (prog && g_binary_cache_on) written = program_binary_store(job.first, prog);
+            if (prog && job.second.save && prog_list_on() && prog_save_mode() == 1) program_list_save(job.first, job.second);
         }
         if (steps) { printf("[GLSTEP] w%d %016llX built (prog %u) in %llu ms\n", index, (unsigned long long)job.first,
                             prog, (unsigned long long)((gp_now() - t0) / 1000000)); fflush(stdout); }
@@ -716,10 +726,16 @@ void wait_frame_programs() {
     }
     if (out_of_time) {
         ++g_frames_partial;
-        uint32_t still = 0;
-        for (uint64_t k : g_frame_wait) {
-            auto it = g_prog_entries.find(k);
-            if (it != g_prog_entries.end() && it->second.state == kProgQueued) ++still;
+        uint32_t still = 0;   // unique programs (g_frame_wait holds one entry per waiting draw: 296 "programs" were ~25)
+        {
+            std::vector<uint64_t> seen;
+            for (uint64_t k : g_frame_wait) {
+                auto it = g_prog_entries.find(k);
+                if (it == g_prog_entries.end() || it->second.state != kProgQueued) continue;
+                if (std::find(seen.begin(), seen.end(), k) != seen.end()) continue;
+                seen.push_back(k);
+                ++still;
+            }
         }
         if (g_frames_partial <= 20 || (g_frames_partial % 60) == 0) {
             printf("[GLWAIT] replay %llu: %llu ms budget spent, %u program(s) still building (%zu queued): their draws skipped this frame (%llu partial frames so far)\n",
@@ -842,7 +858,8 @@ GLuint program(const LswGlShader* vs, const LswGlShader* ps, const LswGlShader* 
             g_programs.emplace(key, prog);
             return prog;
         }
-        if (prog_list_on()) program_list_save(ckey, s);
+        if (prog_list_on() && prog_save_mode() == 2) program_list_save(ckey, s);   // old: SD write on the render thread
+        s.save = true;   // mode 1: the worker writes it once built (boot-queued sets already have their file)
         std::lock_guard<std::mutex> lk(g_prog_mtx);
         ProgEntry& e = g_prog_entries[ckey];
         if (e.state == kProgQueued && !e.requested) {

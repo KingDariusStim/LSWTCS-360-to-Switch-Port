@@ -170,9 +170,12 @@ class Link:
 
     def _dispatch(self, typ, payload, aux):
         if typ == T_LOG:
+            text = payload.decode("utf-8", "replace").replace("\0", "")
             if self.show_log:
-                sys.stdout.write(payload.decode("utf-8", "replace").replace("\0", ""))
+                sys.stdout.write(text)
                 sys.stdout.flush()
+            if getattr(self, "log_hook", None):
+                self.log_hook(text)
         elif typ == T_STAT:
             text = payload.decode("utf-8", "replace")
             if self.show_stats:

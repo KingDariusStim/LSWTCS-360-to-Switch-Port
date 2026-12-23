@@ -198,11 +198,26 @@ const LswGlShader* get_glsl(SpirvShader& shader, uint64_t modification, LswGlSta
   std::unique_ptr<LswGlShader> out;
   const bool dump = ucode_dump_on();
   if (dump) ucode_dump(shader, modification, stage);
+  // Always-on cost accounting (2026-12-22): this runs on the CP thread inside the PM4 walk, so every new shader
+  // set holds the frame for its translate + SPIRV-Cross time (31 new shaders at a cutscene start = the 2 s of
+  // 0 fps with the render thread idle). One [GLXLATE] summary per swap that translated anything, plus a line for
+  // any single shader over 100 ms (the switch(pc) dispatcher shaders take 1-2 s each).
+  static uint64_t xl_swap = ~0ull; static unsigned xl_n = 0; static double xl_translate = 0, xl_cross = 0;
+  if (xl_swap != g_geom_swaps_pub) {
+    if (xl_n) {
+      printf("[GLXLATE] swap %llu: %u shader(s) translated on the CP thread, translate %.0f ms + cross %.0f ms\n",
+             (unsigned long long)xl_swap, xl_n, xl_translate, xl_cross);
+      fflush(stdout);
+    }
+    xl_swap = g_geom_swaps_pub; xl_n = 0; xl_translate = 0; xl_cross = 0;
+  }
   auto t0 = std::chrono::steady_clock::now();
+  const auto t_begin = t0;
   double xlate_ms = 0;
   auto* t = shader.GetOrCreateTranslation(modification);
   if (!t->is_translated()) b.translator->TranslateAnalyzedShader(*t);
-  if (dump) { xlate_ms = ms_since(t0); t0 = std::chrono::steady_clock::now(); }
+  xlate_ms = ms_since(t0); t0 = std::chrono::steady_clock::now();
+  xl_translate += xlate_ms; ++xl_n;
   if (!t->is_valid()) {
     log_once(key, stage == kLswGlPixel ? "PS SPIR-V translation failed" : "VS SPIR-V translation failed", nullptr);
   } else {
@@ -215,13 +230,16 @@ const LswGlShader* get_glsl(SpirvShader& shader, uint64_t modification, LswGlSta
                            samplers, err)) {
       log_once(key, "SPIRV-Cross failed", err.c_str());
     } else {
-      if (dump) {
+      const double cross_ms = ms_since(t0);
+      xl_cross += cross_ms;
+      if (dump || xlate_ms + cross_ms >= 100.0) {
         printf("[GLXLATE] %016llX_%016llX %s: %u ucode dw, translate %.1f ms -> %zu B SPIR-V, cross %.1f ms -> %zu B GLSL\n",
                (unsigned long long)shader.ucode_data_hash(), (unsigned long long)modification,
                stage == kLswGlPixel ? "ps" : "vs", unsigned(shader.ucode_dword_count()), xlate_ms, bin.size(),
-               ms_since(t0), glsl.size());
+               cross_ms, glsl.size());
         fflush(stdout);
       }
+      (void)t_begin;
       // Pixel shaders without `precise` (LSWTCS_GLPSPRECISE=1 keeps it): Xenia marks every ALU result NoContraction
       // to reproduce the 360's rounding exactly, which stops Mesa fusing mul+add into ffma and reordering, roughly
       // doubling the ALU instruction count of the heavy full-screen passes on the Switch GPU (hardware [GLGPU]: top
