@@ -51,10 +51,47 @@ endif()
 add_library(GameCode OBJECT ${UNITY_SOURCES})
 target_include_directories(GameCode PRIVATE
     "${RECOMP_OUTPUT}" "${LSW_ROOT}/LSWTCSRuntime/include" "${LSW_ROOT}/simde/simde")
+# Optimisation of the game code (PROPOSALS_2026-12-22_10ms.md section 3, #1). LSW_GAME_OPT: -O2 or -O3.
+# LSW_GAME_LTO: link-time optimisation across the unity units (the link then re-optimises everything: slower,
+# more memory). LSW_GAME_PGO: "" (off), "generate" (instrumented build; the game writes .gcda profiles under
+# sdmc:/lswtcs/pgo at exit or on the USB link's "pgodump") or "use" (reads <build>/CMakeFiles/GameCode.dir/unity/
+# game_N.gcda, where tools/pgo_pull.py puts them). Build the instrumented variant in its own directory:
+# LSW_BUILD_DIR=build_pgo switch/build.sh lswtcs_nro. See PORTING_60FPS_AND_TOOLS.md.
+set(LSW_GAME_OPT "-O3" CACHE STRING "Optimisation level for the recompiled game code")
+option(LSW_GAME_LTO "Link-time optimisation for the recompiled game code" OFF)
+set(LSW_GAME_PGO "" CACHE STRING "Profile-guided optimisation: empty, generate or use")
 target_compile_options(GameCode PRIVATE
     # -g1 (line tables only): full -g on 20-file unity units costs GCC several GB each.
-    ${LSW_ARCH_FLAGS} ${LSW_COMPAT} -O2 -g1 -w -fno-exceptions -fno-rtti
+    ${LSW_ARCH_FLAGS} ${LSW_COMPAT} ${LSW_GAME_OPT} -g1 -w -fno-exceptions -fno-rtti
     -ffunction-sections -fdata-sections)
+set(LSW_GAME_LINK_FLAGS "")
+if(LSW_GAME_LTO)
+    target_compile_options(GameCode PRIVATE -flto -fno-fat-lto-objects)
+    list(APPEND LSW_GAME_LINK_FLAGS -flto=4 ${LSW_GAME_OPT})
+endif()
+set(LSW_GAME_PGO_UNITS "" CACHE STRING "generate: instrument only these unity unit numbers (semicolon list); empty = all")
+if(LSW_GAME_PGO STREQUAL "generate")
+    # Edge counters only, plain (racy) updates: -fprofile-generate adds value and indirect-call profiling through
+    # thread-local counters, which made the game code 3.5x larger (342 MB of text, 2026-12-22). Even edge counters on
+    # all 159 units (+118 MB NRO, +31 MB bss) did not fit next to the game's 2.4 GB heap: the hub load died. The
+    # sampler puts 72 % of the main thread's guest time in six units (game_121..126), so instrument those:
+    # -DLSW_GAME_PGO_UNITS="121;122;123;124;125;126". The GIL serialises most guest code; -fprofile-correction at use
+    # time tolerates the racy counters. Build only the main target: switch/build.sh lswtcs_nro (M0 cannot link gcov).
+    if(LSW_GAME_PGO_UNITS STREQUAL "")
+        target_compile_options(GameCode PRIVATE -fprofile-arcs -fprofile-update=single)
+    else()
+        foreach(u IN LISTS LSW_GAME_PGO_UNITS)
+            set_property(SOURCE "${UNITY_DIR}/game_${u}.cpp" APPEND PROPERTY COMPILE_OPTIONS -fprofile-arcs -fprofile-update=single)
+        endforeach()
+        message(STATUS "LSWTCS: PGO instrumentation on units ${LSW_GAME_PGO_UNITS}")
+    endif()
+    # The runtime's `pgodump` command references __gcov_dump/__gcov_reset weakly (so ordinary builds link without
+    # libgcov); a weak reference does not pull an archive member, so name them here or pgodump says "not instrumented".
+    list(APPEND LSW_GAME_LINK_FLAGS -fprofile-arcs -Wl,--undefined=__gcov_dump -Wl,--undefined=__gcov_reset)
+elseif(LSW_GAME_PGO STREQUAL "use")
+    target_compile_options(GameCode PRIVATE -fprofile-use -fprofile-correction -Wno-missing-profile
+        -Wno-error=coverage-mismatch)   # a unit whose CFG changed since the profile just loses it
+endif()
 
 # ---- XMA audio decoding: FFmpeg subset (aarch64 files instead of x86) + Xenia XmaContextNew ----
 set(XENIA_ROOT "${LSW_ROOT}/xenia-canary")
@@ -145,7 +182,7 @@ target_compile_options(lsw_spirv PRIVATE ${LSW_ARCH_FLAGS} ${LSW_COMPAT} -O2 -g 
 set(RT "${LSW_ROOT}/LSWTCSRuntime/source")
 add_executable(lswtcs
     "${RT}/main.cpp" "${RT}/kernel_stubs.cpp" "${RT}/gpu_ringbuf.cpp" "${RT}/native_lz2k.cpp" "${RT}/native_reverb.cpp"
-    "${RT}/native_crt.cpp" "${RT}/lsw_net_host.cpp"
+    "${RT}/native_crt.cpp" "${RT}/native_tblfind.cpp" "${RT}/lsw_net_host.cpp"
     source/platform_switch.cpp source/win32_switch.cpp source/null_backends.cpp source/linux_shim.cpp
     source/gl_backend.cpp source/mesa_shim.cpp source/audio_switch.cpp source/usb_link.cpp)
 # The runtime's main() runs on a 16 MB thread started by platform_switch.cpp.
@@ -183,7 +220,7 @@ target_link_options(lswtcs PRIVATE
     -Wl,--wrap=svcCreateTransferMemory -Wl,--wrap=svcMapTransferMemory -Wl,--wrap=svcUnmapTransferMemory
     -Wl,--wrap=svcSendSyncRequest -Wl,--wrap=svcMapSharedMemory -Wl,--wrap=svcSetMemoryPermission
     -Wl,--wrap=nvIoctl -Wl,--wrap=nvIoctl2 -Wl,--wrap=nvIoctl3
-    -Wl,-Map=lswtcs.map)
+    -Wl,-Map=lswtcs.map ${LSW_GAME_LINK_FLAGS})
 # rpmalloc as the process allocator (third_party/rpmalloc/rpmalloc_switch.c): per-thread caches instead
 # of newlib's single malloc lock, which serialised parallel shader builds. -DLSW_RPMALLOC=OFF = newlib.
 option(LSW_RPMALLOC "Use rpmalloc for malloc/free" ON)

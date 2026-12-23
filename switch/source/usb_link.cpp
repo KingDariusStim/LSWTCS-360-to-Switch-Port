@@ -308,6 +308,11 @@ void send_stat() {
     if (n > 0) send_data(T_STAT, (const uint8_t*)line, uint32_t(n));
 }
 
+// Profile-guided optimisation (switch/CMakeLists.txt LSW_GAME_PGO=generate): libgcov's dump entry points, absent
+// in ordinary builds (weak).
+extern "C" void __gcov_dump(void) __attribute__((weak));
+extern "C" void __gcov_reset(void) __attribute__((weak));
+
 void handle_cmd(char* line) {
     char* sp = strchr(line, ' ');
     char* arg = nullptr;
@@ -349,6 +354,16 @@ void handle_cmd(char* line) {
     } else if (!strcmp(line, "flush")) {
         fflush(stdout);
         resp("flushed");
+    } else if (!strcmp(line, "pgodump")) {   // pgodump [reset]: write the .gcda profiles now (instrumented builds)
+        if (!__gcov_dump) { resp("pgodump: not an instrumented build (configure with -DLSW_GAME_PGO=generate)"); return; }
+        const u64 t0 = armGetSystemTick();
+        __gcov_dump();
+        if (arg && !strcmp(arg, "reset") && __gcov_reset) __gcov_reset();
+        const char* pre = getenv("GCOV_PREFIX");
+        printf("[USB] pgodump: profiles written under %s\n", pre ? pre : "(object paths)");
+        fflush(stdout);
+        resp("pgodump: profiles written under %s in %llu ms%s", pre ? pre : "(object paths)",
+             (unsigned long long)(armTicksToNs(armGetSystemTick() - t0) / 1000000ull), (arg && !strcmp(arg, "reset")) ? ", counters reset" : "");
     } else if (!strcmp(line, "shot") || !strcmp(line, "resdump")) {
         const char* trig = !strcmp(line, "shot") ? "shot_now" : "resdump_now";
         if (FILE* t = fopen(trig, "wb")) { fclose(t); resp("%s requested (next replay)", line); }
@@ -480,9 +495,27 @@ void sync_main() {
 
 }  // namespace
 
+// env.txt is applied after the tee exists: peek at it for LSWTCS_SDLOG=0 (same directory as the log file).
+static bool sdlog_off(const char* sd_path) {
+    if (const char* e = getenv("LSWTCS_SDLOG")) return e[0] == '0';
+    std::string env(sd_path);
+    const size_t slash = env.rfind('/');
+    env = (slash == std::string::npos ? std::string() : env.substr(0, slash + 1)) + "env.txt";
+    FILE* f = fopen(env.c_str(), "rb");
+    if (!f) return false;
+    char line[256]; bool off = false;
+    while (fgets(line, sizeof line, f)) if (!strncmp(line, "LSWTCS_SDLOG=0", 14)) { off = true; break; }
+    fclose(f);
+    return off;
+}
+
 // Called instead of freopen(stdout.log): stdout -> the SD file + the USB ring. Returns stdout.
 extern "C" FILE* lsw_usblink_stdout_tee(const char* sd_path) {
-    g_sd_fd = open(sd_path, O_RDWR | O_CREAT | O_TRUNC, 0666);   // RDWR: `get stdout.log` reads through this handle
+    // LSWTCS_SDLOG=0 (A/B, 2026-12-22): no SD copy of the log at all, only the USB ring. The flusher's 64 KB writes
+    // normally take 4-15 ms, but every 30-40 s one takes 55-68 ms ([NXSVC] worst thr#2 fsFileWrite), the period of
+    // the one 100-150 ms frame per hub walk. The tee is created before env.txt is applied, so sdlog_off() peeks at it.
+    g_sd_fd = -1;
+    if (!sdlog_off(sd_path)) g_sd_fd = open(sd_path, O_RDWR | O_CREAT | O_TRUNC, 0666);   // RDWR: `get stdout.log` reads through this handle
     memset(&g_tee_dev, 0, sizeof g_tee_dev);
     g_tee_dev.name = "usbtee";
     g_tee_dev.structSize = sizeof(int);

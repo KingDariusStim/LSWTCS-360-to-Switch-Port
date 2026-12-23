@@ -3,8 +3,8 @@
 
 The title_to_hub macro pressed Start on a fixed timer after the string table loaded; a build that compiles more
 programs at boot reaches the title later and the press is swallowed (2026-12-22, twice), after which fstat measures
-the title screen. This waits for the title screen itself: the console's per-second [STAT] line (fps, replay ms per
-frame) is ~60 fps at ~1 ms replay for the title and the main menu, 5-10 ms for the hub. Steps:
+the title screen. This waits for the title screen itself: the console's per-second [STAT] line (fps, live texture
+count) shows ~56 textures for the title and the main menu, ~220 for the hub at its spawn (460 after a long session). Steps:
   1. (--restart) relaunch the title and wait for the link to come back
   2. (--from-prompt skips to step 4) wait until the string table has loaded (log grep) and the stats have been "light scene at ~60 fps" for 12 s
   3. press Start, then the menu path (Load Game, slot, confirm)
@@ -19,10 +19,10 @@ class Stats:
     def __init__(self):
         self.lock = threading.Lock(); self.rows = []
     def hook(self, text):
-        m = re.search(r"fps=([\d.]+) swaps=(\d+) .*replay=([\d.]+)ms", text)
+        m = re.search(r"fps=([\d.]+) swaps=(\d+) .*replay=([\d.]+)ms.*tex=(\d+)/", text)
         if m:
             with self.lock:
-                self.rows.append((time.time(), float(m.group(1)), int(m.group(2)), float(m.group(3))))
+                self.rows.append((time.time(), float(m.group(1)), int(m.group(2)), float(m.group(3)), int(m.group(4))))
     def last(self, n):
         with self.lock:
             return list(self.rows[-n:])
@@ -63,8 +63,10 @@ def main(argv):
         usblink.wait_for_console(timeout=240)
         link = usblink.Link(show_log=False, show_stats=False)
     st = Stats(); link.stat_hook = st.hook
-    light = lambda r: r[1] >= 50 and 0.05 <= r[3] <= 3.5
-    heavy = lambda r: r[1] >= 30 and r[3] >= 5.0
+    # Scenes are told apart by live texture count (tex= in [STAT]): title/menus ~56, the hub ~220 at spawn. The replay time
+    # was used before, but it includes the swap's vsync wait and read 11.5 ms at the title on 2026-12-22 (31 draws).
+    light = lambda r: r[1] >= 50 and r[4] <= 150
+    heavy = lambda r: r[1] >= 30 and r[4] >= 150
     if cont:
         return finish(link, st, heavy, True)
     # 1. string table, then a steady light scene = the title screen (the boot logos never hold 12 s at 60 fps)

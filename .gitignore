@@ -7,6 +7,8 @@
 !/LICENSE
 !/HANDOFF_*.md
 !/PORTING_*.md
+!/PLAYBOOK_*.md
+!/PROPOSALS_*.md
 !/backup.sh
 !/run.sh
 !/*.ps1
@@ -58,3 +60,7 @@ __pycache__/
 !/switch/forwarder/build_forwarder.sh
 # Generated from the recompiled guest reverb by tools/gen_native_reverb.py (derived from the game code).
 /LSWTCSRuntime/source/native_reverb_gen.inc
+
+# PGO: instrumented build tree and pulled profiles (tied to one build; see PORTING_60FPS_AND_TOOLS.md section 2.5)
+switch/build_pgo/
+switch/pgo/

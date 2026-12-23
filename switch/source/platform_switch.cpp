@@ -198,17 +198,27 @@ extern "C" int lsw_rp_thread_heap_id(void);
 // Counts, total and worst time, bytes, and the core that called, per call kind.
 extern "C" void lsw_ioctl_report();
 namespace {
-struct SvcStat { const char* name; std::atomic<uint64_t> n{0}, ns{0}, max_ns{0}, bytes{0}, by_core[4]; };
+struct SvcStat { const char* name; std::atomic<uint64_t> n{0}, ns{0}, max_ns{0}, bytes{0}, by_core[4];
+                 std::atomic<uint64_t> max_lr{0}; std::atomic<int> max_thr{-1}; std::atomic<uint32_t> max_h{0}; };   // the worst call: caller offset, thread #, handle
 SvcStat g_svc[9] = {{"SetMemoryAttribute"}, {"MapPhysicalMemory"}, {"UnmapPhysicalMemory"}, {"CreateTransferMemory"},
                     {"MapTransferMemory"}, {"UnmapTransferMemory"}, {"SendSyncRequest"}, {"MapSharedMemory"}, {"SetMemoryPermission"}};
 std::atomic<uint64_t> g_svc_report_tick{0};
-inline void svc_note(int i, uint64_t t0, uint64_t bytes) {
+inline void svc_note(int i, uint64_t t0, uint64_t bytes, const void* lr = nullptr, uint32_t h = 0) {
     const uint64_t t1 = armGetSystemTick();
     const uint64_t ns = armTicksToNs(t1 - t0);
     SvcStat& s = g_svc[i];
     s.n.fetch_add(1, std::memory_order_relaxed); s.ns.fetch_add(ns, std::memory_order_relaxed); s.bytes.fetch_add(bytes, std::memory_order_relaxed);
     uint64_t m = s.max_ns.load(std::memory_order_relaxed);
-    while (ns > m && !s.max_ns.compare_exchange_weak(m, ns, std::memory_order_relaxed)) {}
+    bool worst = false;
+    while (ns > m && !(worst = s.max_ns.compare_exchange_weak(m, ns, std::memory_order_relaxed))) {}
+    if (worst && ns > 2000000) {   // > 2 ms and the window's worst so far: remember who (2026-12-22: a 55-65 ms call every 30-40 s = the walk hitch)
+        const u32 me = threadGetCurHandle();
+        int idx = -1;
+        const uint32_t n = g_thread_tab_n.load(std::memory_order_relaxed);
+        for (uint32_t k = 0; k < n && k < kThreadTab; ++k) if (g_thread_tab[k].handle == me) { idx = int(k); break; }
+        s.max_lr.store(lr ? (u64)lr - (u64)&_start : 0, std::memory_order_relaxed);
+        s.max_thr.store(idx, std::memory_order_relaxed); s.max_h.store(h, std::memory_order_relaxed);
+    }
     if (ns > 200000) {   // > 0.2 ms: which core paid
         u64 mask = 0; s32 core = -1;
         if (R_SUCCEEDED(svcGetThreadCoreMask(&core, &mask, CUR_THREAD_HANDLE)) && core >= 0 && core < 4) s.by_core[core].fetch_add(1, std::memory_order_relaxed);
@@ -216,13 +226,16 @@ inline void svc_note(int i, uint64_t t0, uint64_t bytes) {
     uint64_t due = g_svc_report_tick.load(std::memory_order_relaxed);
     if (due == 0) { g_svc_report_tick.compare_exchange_strong(due, t1 + armNsToTicks(5000000000ull)); return; }
     if (t1 < due || !g_svc_report_tick.compare_exchange_strong(due, t1 + armNsToTicks(5000000000ull))) return;
-    char line[640]; int k = snprintf(line, sizeof line, "[NXSVC] 5 s:");
+    char line[1024]; int k = snprintf(line, sizeof line, "[NXSVC] 5 s:");
     for (SvcStat& x : g_svc) {
         const uint64_t n = x.n.exchange(0), tot = x.ns.exchange(0), mx = x.max_ns.exchange(0), by = x.bytes.exchange(0);
         const uint64_t c0 = x.by_core[0].exchange(0), c1 = x.by_core[1].exchange(0), c2 = x.by_core[2].exchange(0);
+        const uint64_t wlr = x.max_lr.exchange(0); const int wthr = x.max_thr.exchange(-1); const uint32_t wh = x.max_h.exchange(0);
         if (!n) continue;
-        k += snprintf(line + k, sizeof line - k, " %s n=%llu %.2f ms max %.2f ms %llu KB slow/core %llu/%llu/%llu |", x.name, (unsigned long long)n,
+        k += snprintf(line + k, sizeof line - k, " %s n=%llu %.2f ms max %.2f ms %llu KB slow/core %llu/%llu/%llu", x.name, (unsigned long long)n,
                       tot / 1e6, mx / 1e6, (unsigned long long)(by >> 10), (unsigned long long)c0, (unsigned long long)c1, (unsigned long long)c2);
+        if (wlr || wthr >= 0) k += snprintf(line + k, sizeof line - k, " worst thr#%d from +0x%llX h=%X", wthr, (unsigned long long)wlr, wh);
+        k += snprintf(line + k, sizeof line - k, " |");
         if (k >= int(sizeof line) - 80) break;
     }
     printf("%s\n", line);
@@ -244,7 +257,7 @@ extern "C" Result __wrap_svcUnmapTransferMemory(Handle h, void* a, size_t s) { c
 extern "C" void lsw_cpev_ext(char k, uint32_t a, uint32_t b);   // kernel_stubs.cpp CPTRACE: Q/q = slow IPC begin/end on core 2 (a = us, b = core)
 extern "C" Result __real_svcSendSyncRequest(Handle);
 extern "C" Result __wrap_svcSendSyncRequest(Handle h) {
-    const uint64_t t0 = armGetSystemTick(); const Result r = __real_svcSendSyncRequest(h); svc_note(6, t0, 0);
+    const uint64_t t0 = armGetSystemTick(); const Result r = __real_svcSendSyncRequest(h); svc_note(6, t0, 0, __builtin_return_address(0), h);
     const uint64_t us = armTicksToNs(armGetSystemTick() - t0) / 1000;
     if (us > 300) { u64 mask = 0; s32 core = -1; svcGetThreadCoreMask(&core, &mask, CUR_THREAD_HANDLE);
         lsw_cpev_ext('Q', uint32_t(us), uint32_t(core)); }   // its begin = end - us
@@ -858,6 +871,13 @@ extern "C" void lsw_switch_init() {
     printf("[NX] TotalMemory %llu MB, UsedMemory %llu MB at start\n",
            (unsigned long long)(info_u64(InfoType_TotalMemorySize) >> 20),
            (unsigned long long)(info_u64(InfoType_UsedMemorySize) >> 20));
+    // Profile-guided optimisation (LSW_GAME_PGO=generate builds): libgcov writes one .gcda per game-code unit at exit
+    // or on the link's "pgodump", under GCOV_PREFIX. The compiler embedded the PC build directory (backslashes, then
+    // "/GameCode.dir/unity/game_N.gcda"); only '/' is a separator here, so STRIP=3 leaves "/game_N.gcda" and the
+    // files land flat in the data dir. The aarch64-none-elf libgcov has no mkdir: a missing directory is a silent
+    // skip (that is why the earlier pgo/GameCode.dir/unity layout produced nothing). env.txt may override.
+    setenv("GCOV_PREFIX", LSW_DATA_DIR, 0);
+    setenv("GCOV_PREFIX_STRIP", "3", 0);
     load_env_file(LSW_DATA_DIR "/env.txt");
     lsw_usblink_start();   // live log / stats / file transfer over the USB cable (LSWTCS_USBLINK=0 turns it off)
     runtime_selftest();

@@ -194,6 +194,51 @@ macro wait (user reverted).
 
 ---
 
+### 2.5 Compiler-side work on the recompiled game code (2026-12-22, PROPOSALS_2026-12-22_10ms.md #1 and #4)
+
+The game code is 3163 recompiled files built as 159 unity units of 20 (`switch/CMakeLists.txt`). Measured on the
+heaviest unit (game_132, GCC 15.2): -O2 108 s and 5.85 GB peak, -O3 124 s and 5.86 GB (+6 % object), -O2 -flto 35 s
+for 21 MB of bytecode. A full game-code rebuild is ~5500 CPU-seconds (~25 min at LSW_JOBS=4; four units of that size
+at once need more than the 17 GB a 28 GB machine has free next to an editor, so watch the first build at a new level).
+
+- `-DLSW_GAME_OPT=-O3` (now the default): the cheap half of proposal 1. Measured 2026-12-22 against the kept 12:41 -O2
+  build, hub from a fresh load (`hubnav.py --restart`, then `cpubench.py` over the idle45 / walk30 macros):
+  main-thread CPU per frame 13.84 -> 13.1-13.2 ms idle, 13.08 -> 12.5-13.0 ms walking; idle fps 56.4-57.6 -> 57.3-58.7
+  (the frame is still GPU-bound next to core 0, so fps moves ~1). Hub idle sits at the 60 fps cap once the hub has
+  settled for ~10 min (main thread 11.9 ms), so compare fresh loads only, and compare CPU per thread, not fps.
+- `-DLSW_GAME_LTO=ON` (default OFF): left as an option, not the default. Every link would re-optimise 3.4 GB of bytecode,
+  turning each runtime-only rebuild (4 min today) into a game-code rebuild (25 min). Try once with a result worth it.
+- `-DLSW_GAME_PGO=generate|use`: profile-guided optimisation. The instrumented build (its own tree:
+  `LSW_BUILD_DIR=build_pgo LSW_CMAKE_ARGS=-DLSW_GAME_PGO=generate switch/build.sh`) counts edges with plain, racy updates
+  (`-fprofile-arcs -fprofile-update=single`; `-fprofile-correction` at use time tolerates the races, and the
+  value/indirect-call profiling of `-fprofile-generate` made the text 3.5x and did not link) and
+  writes one `game_N.gcda` per unit flat into `sdmc:/lswtcs/` on `usblink.py cmd pgodump` (`pgodump reset` also clears
+  the counters). GCC embedded the PC build directory in each unit (backslashes, then `/GameCode.dir/unity/game_N.gcda`;
+  only `/` separates, so that path is one component); `GCOV_PREFIX=<data dir>` and `GCOV_PREFIX_STRIP=3`, set at startup
+  in platform_switch.cpp before env.txt, strip it. The layout is flat because this libgcov has no mkdir: with the
+  first layout (`pgo/GameCode.dir/unity/`) the dump "succeeded" in 23 ms and wrote nothing, since a directory that
+  does not exist is a silent skip. `switch/tools/pgo_pull.py` pulls the profiles over the link into `<build>/CMakeFiles/GameCode.dir/unity/`,
+  which is where a `-DLSW_GAME_PGO=use` build of the normal tree reads them (`-fprofile-use` without a path = next to
+  the object). Profile the hub idle and walk macros plus a level; a profile from the wrong build is rejected by GCC
+  (`-Wno-missing-profile` keeps units without one quiet, `-fprofile-correction` tolerates the racy counters).
+  **Result 2026-12-22**: hub idle+walk profile on the six hot units (121-126), use build clean, profile verified
+  applied (85-90 % of those units' functions changed size; `sub_8231ED30` 4.9 → 7.6 KB; units 127-132 without a
+  profile grew 0.3-0.75 MB each from `-fprofile-use`'s unroll/peel on guessed probabilities). Main thread 13.16 ms
+  idle / 12.59 ms walk vs 13.14-13.20 / 12.49-12.99 for plain -O3: no gain, inside the noise. Not adopted;
+  `switch/builds_keep/lswtcs_pgo.{nro,elf}` and `switch/pgo/*.gcda` kept, `switch/build` reset to plain -O3.
+- Native `sub_8248D6A8` (LSWTCSRuntime/source/native_tblfind.cpp): the 2048-record handle-table scan that was 2.8 % of
+  the main thread. The table is untouched; a 4096-slot direct-mapped cache remembers the record index per (table, key)
+  and is trusted only after re-checking the record's flag and key, so a freed or reused record costs one compare and
+  falls back to the original scan on host pointers. r9/r10 are reproduced because the recompiled callers read them
+  back. `LSWTCS_TBLFIND=0` runs the guest function; `[TBLFIND] calls/hits/scans/notfound` lines report the hit rate.
+  The first-match rule holds because the insert path (sub_8248E858) searches before inserting, so in-use keys are
+  unique. Sampler check (`LSWTCS_SAMPLEPROF=1`, `touch sampleprof_reset`, idle45, `get sampleprof.txt`,
+  `nxprof.py --id 0`): the guest function was 1.9 % of the main thread with `LSWTCS_TBLFIND=0`, the native one is 0.2 %
+  with it on, i.e. ~0.2 ms per frame; the per-thread CPU timer cannot see a change that small (noise ~0.2-0.3 ms).
+- `switch/tools/cpubench.py <macro> [label]`: CPU per frame per host thread (the link's `threads` table before and after
+  the macro, divided by the frames `fstat` counted). `hubnav.py` tells the scenes apart by live texture count now
+  (`tex=` in [STAT]: title ~51-56, hub 170-250 at spawn), because the replay time includes the vsync wait.
+
 ## 3. GPU: bandwidth, not shading
 
 ### 3.1 The numbers that decided it

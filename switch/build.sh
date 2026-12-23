@@ -7,6 +7,9 @@
 # exhausted a 24 GB machine and 6 left only ~2 GB free next to the editor and browser.
 WIN=$(cd "$(dirname "$0")" && pwd -W)
 JOBS=${LSW_JOBS:-4}
+# LSW_BUILD_DIR (default build): a second tree, e.g. build_pgo for the instrumented game code (LSW_GAME_PGO=generate).
+# LSW_CMAKE_ARGS: extra -D options for the first configure of that tree.
+B=${LSW_BUILD_DIR:-build}
 exec /c/devkitPro/msys2/usr/bin/bash.exe -lc "cd \"\$(cygpath -u '$WIN')\" && \
-  { [ -f build/build.ninja ] || \$DEVKITPRO/portlibs/switch/bin/aarch64-none-elf-cmake -G Ninja \
-      -S . -B build -DCMAKE_BUILD_TYPE=Release; } && ninja -C build -j$JOBS $*"
+  { [ -f $B/build.ninja ] || \$DEVKITPRO/portlibs/switch/bin/aarch64-none-elf-cmake -G Ninja \
+      -S . -B $B -DCMAKE_BUILD_TYPE=Release $LSW_CMAKE_ARGS; } && ninja -C $B -j$JOBS $*"
