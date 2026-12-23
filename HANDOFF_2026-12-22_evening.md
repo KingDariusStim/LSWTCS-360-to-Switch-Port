@@ -58,6 +58,47 @@ Both core 0 and the GPU sit at the budget; every further millisecond must come o
   `[STAT]` line before assuming which build and env are live. A second Switch (LSW3, USB 057E:3003) belongs to
   another session; our tools open 057E:3000 only.
 
+## 2b. The run died of std::bad_alloc at the memory ceiling (found 22:10 from the SD log over MTP)
+
+The 19:58 build's run (play env, level entered ~20:0x) ended after 413 208 guest swaps (~1 h 55 min, about 21:53)
+with `[NX] C++ throw of St9bad_alloc` during a level cutscene (`Minicut 7`, `CANNON4` objects). Not a code fault:
+the heap could not grow. Log: `switch/hwlogs/mtp_20261222_wrap/stdout.log` (pulled over MTP, 1.9 MB; the
+`[NX] throw` backtrace never reached the card).
+
+- **At the throw:** heap arena 2888 MB, in use 2844 MB, free 44 MB; process 3281 of 3285 MB (that figure is fixed
+  from boot: the arena is the only thing that grows, and its last map failed: `newlib-mapped 2844 MB (344 maps, 15
+  releases, 1 failed)`). rpmalloc mapped 2823 MB = spans in use 804 (small/med live 201) + huge 1753 + **thread
+  cache 212** + reserved 38 + slack 14.
+- **Arena steps over the run:** 2278 MB (title/hub) -> 2370/2431 -> 2533 (level load) -> 2740 -> 2888 (second area)
+  -> flat for an hour (in use 2770 -> 2810 -> 2822 as textures rose 656 -> 839) -> 2844 at the throw.
+- **Large live sites at the throw** (`[RPM] large live by call site`, progsave.elf): guest window maps 595 MB (6
+  maps, by design); nouveau buffers 534 MB x 4 (`st_bufferobj_data`: the 512 MB shared-memory SSBO mirror
+  `gl_backend.cpp:196` plus three small ones); mesa textures 341 MB over 394 miptrees (`[NXMEM]` counts 159 MB of
+  texel data: mesa's padding/tiling doubles it; 0 evicted all run); **the CP-split register journal `g_jr` 148 MB
+  x 1** (`kernel_stubs.cpp:3389`, a `std::vector<uint32_t>` that only `erase()`s at drain, so its capacity stays at
+  the worst frame's size for ever); XMA: 138 MB in 277 `av_mallocz` codec contexts + 60 MB `av_buffer_alloc`;
+  thread stacks 73 MB x 9; `_mesa_ShaderSource` copies 17 MB x 279.
+- **Thread caches (212 MB idle while the map failed):** compile workers 47 + 45 MB (heaps 32/31), a guest-created
+  thread 42 MB (heap 28), heap 11 37 MB. rpmalloc limits in `rpmalloc.c`: `MAX_THREAD_SPAN_CACHE 400` spans
+  (25 MB of 64 KB spans per heap) + `MAX_THREAD_SPAN_LARGE_CACHE 100` per large class, `ENABLE_GLOBAL_CACHE 1`,
+  32 heaps.
+- **Levers, cheapest first:** (1) `rpmalloc_config_t::map_fail_callback` (already in rpmalloc.c, unset in
+  `rpmalloc_switch.c lsw_rp_ensure`): on a failed map, `rpmalloc_thread_collect()` + drain the global cache and
+  return 1 so `_rpmalloc_mmap` retries; and lower `MAX_THREAD_SPAN_CACHE` / the large-cache limits so 32 heaps
+  cannot sit on 212 MB. (2) `g_jr.shrink_to_fit()` (or a swap with a right-sized vector) when the queue drains and
+  capacity > 4x size: 148 MB. (3) Texture eviction by age at a budget (341 MB mesa-side, 0 evicted). (4) The 512 MB
+  SSBO mirror and the XMA contexts are design costs; leave them.
+- **Atmosphère report** `atmosphere/crash_reports/01791738615_054c535443530000.log` (pulled to the same folder):
+  "Instruction Abort" at a page-aligned PC (0x423F0EE000) on a 20-thread lswtcs process, 11.5 h after the morning's
+  report (01791697131, the NIR A/B crash). Consistent with `std::terminate` after the uncaught throw unwinding
+  through recompiled frames without unwind tables; not verified (hbl is the only module the report lists, so the
+  NRO base cannot be recovered from it). Console clock reads October 2026 (0179... names).
+- **crash.log on the card is NOT this run:** new since 2026-11-28 (SHA differs) but its runtime frames match none
+  of the four kept ELFs (1241 / o3 / pgo / progsave), and this stdout.log has no `[CRASH]` line. `hang.log` holds 23
+  watchdog dumps from older runs (console uptime 84 022 s / 97 659 s, 116 116 and 55 981 swaps): also not this run.
+- Related: memory `bad_alloc_long_session.md` (the 2026-11-05 ucode-memo leak was a different, fixed bad_alloc;
+  this one is the level working set + caches against a 2.9 GB arena).
+
 ## 3. Owed work, in order
 
 1. ~~PGO~~ **done 17:45, no gain** (playbook §3.5, PORTING_60FPS §2.5): profile applied and verified, main thread
@@ -76,9 +117,11 @@ Both core 0 and the GPU sit at the budget; every further millisecond must come o
    while the user sits at the title; fix order = pause workers during a replay, one worker until the first load.
 5. **Periodic 100-150 ms hitch** every 30-40 s in the hub (stutter handoff §2.3b, playbook §5.3): not the SD log;
    next capture is the stall split at `LSWTCS_GLSTALLMS=80`.
-6. Relink with the unique-program `[GLWAIT]` count (see §2) before the next stutter recording.
-7. GPU: zero-copy resolves, post-chain pass pricing, `LSWTCS_GLFLUSHN` A/B (playbook §4, §6).
-8. Clocks (GPU 921 / EMC 1600) remain the user's decision; do not set `LSWTCS_CLK_*` without their go-ahead.
+6. **bad_alloc after ~2 h in a level (§2b):** map_fail_callback cache drain + lower rpmalloc cache caps, `g_jr`
+   shrink, texture eviction. Reproduce with `[NXMEM] swap:` lines (every 1200 swaps) in a long level session.
+7. Relink with the unique-program `[GLWAIT]` count (see §2) before the next stutter recording.
+8. GPU: zero-copy resolves, post-chain pass pricing, `LSWTCS_GLFLUSHN` A/B (playbook §4, §6).
+9. Clocks (GPU 921 / EMC 1600) remain the user's decision; do not set `LSWTCS_CLK_*` without their go-ahead.
 
 ## 4. Standing rules (from the user)
 
