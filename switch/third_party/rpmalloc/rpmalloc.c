@@ -1489,21 +1489,16 @@ _rpmalloc_global_cache_finalize(global_cache_t* cache) {
 
 static void
 _rpmalloc_global_cache_insert_spans(span_t** span, size_t span_count, size_t count) {
-	size_t cache_limit = (span_count == 1) ?
+	const size_t cache_limit = (span_count == 1) ?
 		GLOBAL_CACHE_MULTIPLIER * MAX_THREAD_SPAN_CACHE :
 		GLOBAL_CACHE_MULTIPLIER * (MAX_THREAD_SPAN_LARGE_CACHE - (span_count >> 1));
-#ifdef LSW_GLOBAL_LARGE_CACHE_BYTES
-	if (span_count > 1) {   /* LSWTCS: byte cap per large class (see _rpmalloc_heap_cache_insert) */
-		size_t bylimit = LSW_GLOBAL_LARGE_CACHE_BYTES / (span_count * _memory_span_size); if (bylimit < 2) bylimit = 2;
-		if (cache_limit > bylimit) cache_limit = bylimit;
-	}
-#endif
 
 	global_cache_t* cache = &_memory_span_cache[span_count - 1];
 
 	size_t insert_count = count;
 	while (!atomic_cas32_acquire(&cache->lock, 1, 0))
 		_rpmalloc_spin();
+	rpmalloc_assert(cache->count <= cache_limit, "Global cache over its limit");
 
 #if ENABLE_STATISTICS
 	cache->insert_count += count;
@@ -1731,6 +1726,21 @@ _rpmalloc_heap_global_finalize(heap_t* heap) {
 }
 
 //! Insert a single span into thread heap cache, releasing to global cache if overflow
+/* LSWTCS 2026-12-23: per-class limit of the thread cache for large spans. rpmalloc's limit is a span count, so a class
+ * of 1 MB spans could park 30 MB per heap (240 MB over 32 heaps next to a 2.9 GB arena ceiling): with
+ * LSW_THREAD_LARGE_CACHE_BYTES it is also capped by bytes. Used by the insert and by the global-cache refill, which
+ * must not bring in more spans than the class may hold. */
+static size_t
+lsw_large_cache_limit(size_t span_count) {
+	size_t cache_limit = (MAX_THREAD_SPAN_LARGE_CACHE - (span_count >> 1));
+#ifdef LSW_THREAD_LARGE_CACHE_BYTES
+	size_t bylimit = LSW_THREAD_LARGE_CACHE_BYTES / (span_count * _memory_span_size);
+	if (bylimit < 2) bylimit = 2;
+	if (cache_limit > bylimit) cache_limit = bylimit;
+#endif
+	return cache_limit;
+}
+
 static void
 _rpmalloc_heap_cache_insert(heap_t* heap, span_t* span) {
 	if (UNEXPECTED(heap->finalize != 0)) {
@@ -1760,16 +1770,14 @@ _rpmalloc_heap_cache_insert(heap_t* heap, span_t* span) {
 		size_t cache_idx = span_count - 2;
 		span_large_cache_t* span_cache = heap->span_large_cache + cache_idx;
 		span_cache->span[span_cache->count++] = span;
-		size_t cache_limit = (MAX_THREAD_SPAN_LARGE_CACHE - (span_count >> 1));
-#ifdef LSW_THREAD_LARGE_CACHE_BYTES
-		/* LSWTCS 2026-12-23: cap each large class's thread cache by bytes, not spans. The span-count cap let one heap
-		 * hold 97 MB of idle large spans (240 MB over 32 heaps) next to a 2.9 GB arena ceiling. */
-		{ size_t bylimit = LSW_THREAD_LARGE_CACHE_BYTES / (span_count * _memory_span_size); if (bylimit < 2) bylimit = 2; if (cache_limit > bylimit) cache_limit = bylimit; }
-#endif
+		const size_t cache_limit = lsw_large_cache_limit(span_count);
 		if (span_cache->count >= cache_limit) {
 			const size_t transfer_limit = 2 + (cache_limit >> 2);
-			const size_t transfer_count = (THREAD_SPAN_LARGE_CACHE_TRANSFER <= transfer_limit ? THREAD_SPAN_LARGE_CACHE_TRANSFER : transfer_limit);
-			const size_t remain_count = cache_limit - transfer_count;
+			size_t transfer_count = (THREAD_SPAN_LARGE_CACHE_TRANSFER <= transfer_limit ? THREAD_SPAN_LARGE_CACHE_TRANSFER : transfer_limit);
+			/* LSWTCS: the cache may hold more than the limit (a global refill brought several spans in): move everything
+			 * above remain_count, not a fixed count, so no span is dropped from the array */
+			size_t remain_count = cache_limit - transfer_count;
+			if (span_cache->count > remain_count + transfer_count) transfer_count = span_cache->count - remain_count;
 #if ENABLE_GLOBAL_CACHE
 			_rpmalloc_stat_add64(&heap->thread_to_global, transfer_count * span_count * _memory_span_size);
 			_rpmalloc_stat_add(&heap->span_use[span_count - 1].spans_to_global, transfer_count);
@@ -1837,7 +1845,9 @@ _rpmalloc_heap_global_cache_extract(heap_t* heap, size_t span_count) {
 	} else {
 		span_cache = (span_cache_t*)(heap->span_large_cache + (span_count - 2));
 		wanted_count = THREAD_SPAN_LARGE_CACHE_TRANSFER;
+		{ const size_t lim = lsw_large_cache_limit(span_count); if (wanted_count > lim) wanted_count = lim; }   /* LSWTCS */
 	}
+	rpmalloc_assert(span_cache->count == 0, "Thread cache not empty at global refill");
 	span_cache->count = _rpmalloc_global_cache_extract_spans(span_cache->span, span_count, wanted_count);
 	if (span_cache->count) {
 		_rpmalloc_stat_add64(&heap->global_to_thread, span_count * span_cache->count * _memory_span_size);

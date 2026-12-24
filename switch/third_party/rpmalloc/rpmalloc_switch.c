@@ -45,8 +45,9 @@
  * heap, 8 MB in the global cache (which lsw_span_map drains on a failed map anyway). ENABLE_ADAPTIVE_THREAD_CACHE only
  * keeps statistics in this rpmalloc version; it does not limit the caches. */
 #define LSW_THREAD_LARGE_CACHE_BYTES ((size_t)1 << 20)
-#define LSW_GLOBAL_LARGE_CACHE_BYTES ((size_t)8 << 20)
-#define ENABLE_ADAPTIVE_THREAD_CACHE 1
+/* rpmalloc's own consistency checks (2026-12-24: a data abort inside _rpmalloc_allocate_large on a span pointer of 1
+ * after the first byte-cap build; the checks name the first inconsistent cache instead). error_callback below. */
+#define ENABLE_ASSERTS 1
 #include "rpmalloc.c"
 #undef sysconf
 
@@ -69,8 +70,7 @@ static uint64_t g_nl_map_retry, g_nl_map_retry_ok, g_nl_map_retry_freed;   /* ma
 static uint64_t lsw_rp_release_caches(void) {
     uint64_t freed = 0;
     heap_t* heap = get_thread_heap_raw();
-    if (heap) {
-        _rpmalloc_heap_cache_adopt_deferred(heap, 0);
+    if (heap) {   /* only the idle span caches: this runs inside an allocation on this heap, so no deferred-free adoption here */
         for (size_t iclass = 0; iclass < LARGE_CLASS_COUNT; ++iclass) {
             span_cache_t* sc = !iclass ? &heap->span_cache : (span_cache_t*)(heap->span_large_cache + (iclass - 1));
             for (size_t i = 0; i < sc->count; ++i) { freed += (uint64_t)(iclass + 1) * _memory_span_size; _rpmalloc_span_unmap(sc->span[i]); }
@@ -112,6 +112,12 @@ static void lsw_span_unmap(void* address, size_t size, size_t offset, size_t rel
     }
 }
 
+/* ENABLE_ASSERTS: rpmalloc found an inconsistency. Say which, then abort (the [NX] abort hook prints a backtrace). */
+static void lsw_rp_error(const char* message) {
+    printf("[RPM] ASSERT: %s\n", message);
+    fflush(stdout);
+    abort();
+}
 static void lsw_rp_ensure(void) {
     if (rpmalloc_is_thread_initialized()) return;
     if (!_rpmalloc_initialized) {   /* first allocation of the process (crt0, single-threaded) */
@@ -119,6 +125,7 @@ static void lsw_rp_ensure(void) {
         memset(&cfg, 0, sizeof cfg);
         cfg.memory_map = lsw_span_map;
         cfg.memory_unmap = lsw_span_unmap;
+        cfg.error_callback = lsw_rp_error;
         cfg.page_size = 4096;
         rpmalloc_initialize_config(&cfg);
         return;

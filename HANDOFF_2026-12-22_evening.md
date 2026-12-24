@@ -144,6 +144,41 @@ tiled-IB repeats probably not skipped in this level (12k-draw frames) + texture 
 evictions). Log: `switch/hwlogs/mtp_20261223_crash/` + the scratchpad recording `memfix2_tail.log` (copy it to hwlogs
 at wrap-up). USB: the user's cable was flaky (five drops); `usblink.py tail` now re-execs itself after a drop.
 
+## 2e. memfix3 CRASHED after ~90 min (2026-12-24 ~01:1x): my byte caps were inconsistent; fixed in `lswtcs_memfix4`
+
+Not a bad_alloc this time: a data abort on the CP thread, `[CRASH] desc=0x101 pc=+0x14F40 far=0xD`, inside
+`_rpmalloc_allocate_large` (rpmalloc.c:2282, `span->size_class = SIZE_CLASS_LARGE` with span == 0x1), reached from
+`__wrap__memalign_r` <- `operator new` <- `std::vector<uint32_t>::_M_realloc_append` <- `jrn` (kernel_stubs.cpp:3395),
+i.e. the register-journal push_back growing to ~2 MB (span_count 32). So `_rpmalloc_heap_extract_new_span` handed out a
+garbage span pointer from a cache slot. The run: heap 2718-2726 MB (never at the ceiling), 4 journal compactions, the
+[RPM] report at the crash says 0 failed maps and 0 cache drains, so `lsw_rp_release_caches` never ran. That leaves the
+cap bookkeeping, and it is wrong in memfix3:
+
+* `_rpmalloc_heap_global_cache_extract` refills an EMPTY thread cache with `THREAD_SPAN_LARGE_CACHE_TRANSFER` (4) spans,
+  but my byte cap makes the per-class limit 2 for 1 MB+ spans. The next free then hits the insert path with count 5 >
+  limit 2, which moves a fixed 2 spans to the global cache and sets count to the "remaining" 0: three spans vanish
+  from the array while the heap thinks they are cached (leak), and the count/array drift is the kind of thing that
+  yields a bogus slot read. Also the global-cache byte cap changed `insert_count` semantics against the extract side.
+
+Fix (memfix4, built 2026-12-24 01:32, `switch/builds_keep/lswtcs_memfix4.*`):
+* one helper `lsw_large_cache_limit(span_count)` (rpmalloc.c) used by BOTH the thread-cache insert and the global refill
+  (`wanted_count = min(TRANSFER, limit)`), and the insert moves `count - remain_count` spans when the cache is over the
+  limit instead of a fixed count: no span can be dropped from the array again.
+* the global-cache byte cap is REMOVED (back to rpmalloc's own limit); the drain on a failed newlib map empties the
+  global cache anyway.
+* `lsw_rp_release_caches` no longer calls `_rpmalloc_heap_cache_adopt_deferred` (it runs inside an allocation).
+* `ENABLE_ASSERTS 1` with `error_callback = lsw_rp_error` -> `[RPM] ASSERT: <message> (<expr>) at rpmalloc.c:<line>`
+  then abort() (the [NX] abort hook prints the backtrace). Two new asserts: thread cache empty at a global refill,
+  global cache within its limit under the lock. If this build dies, the log names the first inconsistent cache.
+
+Fallback if memfix4 misbehaves: `lswtcs_memfix2` (journal compaction only, stock caches) survived 40 min AT the ceiling
+with 0 throws. Verification wanted for memfix4: one long level + a level change with no `[RPM] ASSERT`, no `[CRASH]`,
+no throw; the `[RPM]` report (`usblink.py --quiet cmd report 1`, then `get stdout.log`) should show thread caches well
+under the 240 MB of memfix2.
+
+Files: `switch/hwlogs/mtp_20261224_crash/` (crash.log, stdout.log of the crashed run, Atmosphère report
+01791738615, `recording_memfix2_memfix3.log` = the full 12-23 live recording incl. the [CRASH] dump).
+
 ## 3. Owed work, in order
 
 1. ~~PGO~~ **done 17:45, no gain** (playbook §3.5, PORTING_60FPS §2.5): profile applied and verified, main thread
