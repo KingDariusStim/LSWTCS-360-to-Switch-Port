@@ -40,8 +40,12 @@
 #define THREAD_SPAN_CACHE_TRANSFER 32
 #define MAX_THREAD_SPAN_LARGE_CACHE 32
 #define THREAD_SPAN_LARGE_CACHE_TRANSFER 4
-/* Adaptive: a heap's cache limit follows its recent high-water mark of spans in use instead of the fixed cap. 2026-12-23:
- * with the fixed caps alone four heaps still held 26-29 MB each (large classes: 40 x 576 KB = 23 MB in one class). */
+/* The large-class caps are span counts, so a class of 1 MB spans could still hold 30 MB per heap: 2026-12-23 a level
+ * session had 240 MB in thread caches (one heap 97 MB). Byte caps per large class (rpmalloc.c, LSWTCS edits): 1 MB per
+ * heap, 8 MB in the global cache (which lsw_span_map drains on a failed map anyway). ENABLE_ADAPTIVE_THREAD_CACHE only
+ * keeps statistics in this rpmalloc version; it does not limit the caches. */
+#define LSW_THREAD_LARGE_CACHE_BYTES ((size_t)1 << 20)
+#define LSW_GLOBAL_LARGE_CACHE_BYTES ((size_t)8 << 20)
 #define ENABLE_ADAPTIVE_THREAD_CACHE 1
 #include "rpmalloc.c"
 #undef sysconf

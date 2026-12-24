@@ -129,6 +129,21 @@ std::bad_alloc ~5 min into a level (18 578 guest swaps). The backtrace now reach
   a menu). The USB cable is flaky (four pipe errors in one evening): `usblink.py tail` now reconnects by itself.
 - Texture eviction (`LSWTCS_GLTEXMB`, default 192 MB) will start in longer sessions: watch for stutter from re-decodes.
 
+## 2d. Third build (2026-12-23 23:5x, `lswtcs_memfix3`, on the SD): allocator caches capped by bytes
+
+The second level on memfix2 ran ~40 min at the ceiling with 0 throws and 0 failed maps (arena 2896 -> 2948 MB
+through a new-area load), but `report 1` showed **thread caches 240 MB** (one heap 97 MB): rpmalloc's large-class
+caps are span counts, so a class of 1 MB spans parks 30 MB per heap, and `ENABLE_ADAPTIVE_THREAD_CACHE` only keeps
+statistics in this version. memfix3 caps each large class by bytes (rpmalloc.c `LSW_THREAD_LARGE_CACHE_BYTES` 1 MB per
+heap, `LSW_GLOBAL_LARGE_CACHE_BYTES` 8 MB): same point of a level, **thread cache 84 MB** (compile workers 23 + 29 MB:
+they touch many classes), global 15 MB. Journal compaction and the drain-and-retry unchanged.
+
+The level's frame rate was poor (median 21.9 fps, p10 15.9) and is NOT the memory work: 3916 draws a frame on average,
+12 089 peak, render thread 44.5 ms median (`replay=`), guest waits ~0, no compile-budget hits. Draw volume = the
+tiled-IB repeats probably not skipped in this level (12k-draw frames) + texture churn at the 192 MB budget (717
+evictions). Log: `switch/hwlogs/mtp_20261223_crash/` + the scratchpad recording `memfix2_tail.log` (copy it to hwlogs
+at wrap-up). USB: the user's cable was flaky (five drops); `usblink.py tail` now re-execs itself after a drop.
+
 ## 3. Owed work, in order
 
 1. ~~PGO~~ **done 17:45, no gain** (playbook §3.5, PORTING_60FPS §2.5): profile applied and verified, main thread

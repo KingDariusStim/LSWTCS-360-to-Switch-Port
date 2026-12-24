@@ -1489,9 +1489,15 @@ _rpmalloc_global_cache_finalize(global_cache_t* cache) {
 
 static void
 _rpmalloc_global_cache_insert_spans(span_t** span, size_t span_count, size_t count) {
-	const size_t cache_limit = (span_count == 1) ?
+	size_t cache_limit = (span_count == 1) ?
 		GLOBAL_CACHE_MULTIPLIER * MAX_THREAD_SPAN_CACHE :
 		GLOBAL_CACHE_MULTIPLIER * (MAX_THREAD_SPAN_LARGE_CACHE - (span_count >> 1));
+#ifdef LSW_GLOBAL_LARGE_CACHE_BYTES
+	if (span_count > 1) {   /* LSWTCS: byte cap per large class (see _rpmalloc_heap_cache_insert) */
+		size_t bylimit = LSW_GLOBAL_LARGE_CACHE_BYTES / (span_count * _memory_span_size); if (bylimit < 2) bylimit = 2;
+		if (cache_limit > bylimit) cache_limit = bylimit;
+	}
+#endif
 
 	global_cache_t* cache = &_memory_span_cache[span_count - 1];
 
@@ -1754,8 +1760,13 @@ _rpmalloc_heap_cache_insert(heap_t* heap, span_t* span) {
 		size_t cache_idx = span_count - 2;
 		span_large_cache_t* span_cache = heap->span_large_cache + cache_idx;
 		span_cache->span[span_cache->count++] = span;
-		const size_t cache_limit = (MAX_THREAD_SPAN_LARGE_CACHE - (span_count >> 1));
-		if (span_cache->count == cache_limit) {
+		size_t cache_limit = (MAX_THREAD_SPAN_LARGE_CACHE - (span_count >> 1));
+#ifdef LSW_THREAD_LARGE_CACHE_BYTES
+		/* LSWTCS 2026-12-23: cap each large class's thread cache by bytes, not spans. The span-count cap let one heap
+		 * hold 97 MB of idle large spans (240 MB over 32 heaps) next to a 2.9 GB arena ceiling. */
+		{ size_t bylimit = LSW_THREAD_LARGE_CACHE_BYTES / (span_count * _memory_span_size); if (bylimit < 2) bylimit = 2; if (cache_limit > bylimit) cache_limit = bylimit; }
+#endif
+		if (span_cache->count >= cache_limit) {
 			const size_t transfer_limit = 2 + (cache_limit >> 2);
 			const size_t transfer_count = (THREAD_SPAN_LARGE_CACHE_TRANSFER <= transfer_limit ? THREAD_SPAN_LARGE_CACHE_TRANSFER : transfer_limit);
 			const size_t remain_count = cache_limit - transfer_count;

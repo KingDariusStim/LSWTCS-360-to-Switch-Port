@@ -482,13 +482,11 @@ def main(argv):
                 break
             link.close()
             print("\n[usblink] link lost; reconnecting (Ctrl-C to stop)...", file=sys.stderr)
-            while True:
-                time.sleep(2.0)
-                try:
-                    link = Link(show_log=True, show_stats="--no-stats" not in argv)
-                    break
-                except SystemExit as e:   # no device / no answer yet: keep trying
-                    print(f"[usblink] still waiting: {e}", file=sys.stderr)
+            # A fresh process: after a cable drop pyusb in this process kept reporting "no device" while Windows saw
+            # it again and a new usblink.py connected at once (2026-12-23). execv keeps the same stdout/stderr.
+            time.sleep(3.0)
+            sys.stdout.flush(); sys.stderr.flush()
+            os.execv(sys.executable, [sys.executable, "-u", os.path.abspath(__file__)] + sys.argv[1:])
     except KeyboardInterrupt:
         pass
     link.close()
