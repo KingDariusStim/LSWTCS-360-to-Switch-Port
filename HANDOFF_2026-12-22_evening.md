@@ -157,8 +157,7 @@ cap bookkeeping, and it is wrong in memfix3:
 * `_rpmalloc_heap_global_cache_extract` refills an EMPTY thread cache with `THREAD_SPAN_LARGE_CACHE_TRANSFER` (4) spans,
   but my byte cap makes the per-class limit 2 for 1 MB+ spans. The next free then hits the insert path with count 5 >
   limit 2, which moves a fixed 2 spans to the global cache and sets count to the "remaining" 0: three spans vanish
-  from the array while the heap thinks they are cached (leak), and the count/array drift is the kind of thing that
-  yields a bogus slot read. Also the global-cache byte cap changed `insert_count` semantics against the extract side.
+  from the array (leak). NOT PROVEN to be what produced the 0x1 pointer (see §2f). Also the global-cache byte cap changed `insert_count` semantics against the extract side.
 
 Fix (memfix4, built 2026-12-24 01:32, `switch/builds_keep/lswtcs_memfix4.*`):
 * one helper `lsw_large_cache_limit(span_count)` (rpmalloc.c) used by BOTH the thread-cache insert and the global refill
@@ -178,6 +177,34 @@ under the 240 MB of memfix2.
 
 Files: `switch/hwlogs/mtp_20261224_crash/` (crash.log, stdout.log of the crashed run, Atmosphère report
 01791738615, `recording_memfix2_memfix3.log` = the full 12-23 live recording incl. the [CRASH] dump).
+
+## 2f. memfix4 run 2026-12-24 (in progress) + three captures of the gas-cloud mirror-floor bug
+
+**Run.** memfix4 deployed over the link, title restarted on it (console uptime t~13970 s; SD lswtcs.nro = 109 840 581 B).
+At t=20141 the run is 103 min long: 0 asserts, crashes, throws. memfix3 died after ~90 min, so this is only just past
+that point and NOT yet proof. Heap 2216 (title) -> 2529 (level load) -> 2831 -> 2863 MB. The compaction message prints
+only its first 4 times, so "4 compactions" is a floor, not a count. A ~36 min link loss was the USB side (same process
+afterwards, swap counter continuous). The [HANG] dumps at t=19463/19493/19553/19589/19981/20016 are captures: each one
+pauses the game to write a 512 MB guest snapshot (40-47 s) and then the render targets.
+
+**Crash cause, how sure:** the refill/limit mismatch in memfix3 (§2e) is a real bug, but by itself it LEAKS spans; it is
+not shown to produce the span pointer 0x1. memfix4 removes the mismatch and has asserts on. If it dies, read the assert.
+
+**Graphics bug (user):** R2-D2 inside a gas cloud: the gas is not drawn and the floor becomes a full mirror. Outside the
+cloud it is fine. The player can switch the gas off; the floor is then fine at the same spot.
+Local files: `switch/hwlogs/capture_20261224_gascloud/` (hwlogs is gitignored: they exist on this PC and the SD only).
+
+| state | screenshot | draw log | render targets | guest RAM (on the SD only) |
+|---|---|---|---|---|
+| GLITCH, inside the gas | shot_297301.png | drawcap_297301.txt | LOST (overwritten) | guestmem_313244.bin |
+| ok, gas visible | shot_298231.png | drawcap_298231.txt | res_*.png (25) | guestmem_314494.bin |
+| ok, gas switched off | gas_off_314520/shot_314521.png | drawcap_314521.txt | gas_off_314520/res_*.png (25) | guestmem_335562.bin |
+
+* Captures reuse the same `res_<addr>_<w>x<h>.png` names, so each one overwrites the last. Give each capture its own
+  folder before the next session, then retake the glitch frame.
+* The draw logs came over the USB link and skip ~410-430 of ~710-730 record indices per frame. Not checked whether
+  those records are never logged or were dropped by the link: compare with stdout.log on the SD.
+* No cause established. First step: diff drawcap_297301 against 298231 for the floor and gas draws.
 
 ## 3. Owed work, in order
 
