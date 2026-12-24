@@ -63,6 +63,7 @@ static uint64_t g_nl_map_retry, g_nl_map_retry_ok, g_nl_map_retry_freed;   /* ma
 #define LSW_ATOMIC_LD(v) __atomic_load_n(&(v), __ATOMIC_RELAXED)
 
 #define LSW_SPAN_ALIGN ((size_t)64 * 1024)   /* rpmalloc's span size */
+#define LSW_DRAIN_MAX_REQUEST ((size_t)32 << 20)
 /* The arena is at the process ceiling (newlib's malloc failed): give the idle allocator caches back to newlib so the
  * retry can succeed. Only this thread's span caches and the global cache can be touched from here (other heaps are
  * lock-free thread-private; the lower caps above keep them small). Runs inside rpmalloc on this thread's heap, so no
@@ -88,8 +89,11 @@ static uint64_t lsw_rp_release_caches(void) {
 }
 static void* lsw_span_map(size_t size, size_t* offset) {
     char* p = (char*)__real__malloc_r(_REENT, size + LSW_SPAN_ALIGN);
-    if (!p) {
-        LSW_ATOMIC_ADD(g_nl_map_fail, 1);
+    if (!p) LSW_ATOMIC_ADD(g_nl_map_fail, 1);
+    /* Only for requests a drain could plausibly satisfy. Draining strands memory: a span goes back to newlib only with
+     * its whole master, so spans of partly used masters become unusable. Three 512 MB capture snapshots (which have a
+     * fallback) each drained the caches for nothing and cost ~250 MB (2026-12-24, handoff 2g). */
+    if (!p && size <= LSW_DRAIN_MAX_REQUEST) {
         LSW_ATOMIC_ADD(g_nl_map_retry, 1);
         LSW_ATOMIC_ADD(g_nl_map_retry_freed, lsw_rp_release_caches());
         p = (char*)__real__malloc_r(_REENT, size + LSW_SPAN_ALIGN);

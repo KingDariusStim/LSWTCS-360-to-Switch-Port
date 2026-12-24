@@ -223,6 +223,17 @@ Fix owed (not built): do not drain for requests the drain cannot satisfy (e.g. t
 whole masters; or drop the drain, it has never made a retry succeed. Then rerun a long session WITHOUT captures.
 The unattended run sits in one place, so it tests time, not area loads.
 
+## 2h. memfix4 survived the night; drain fix written (2026-12-24 10:30)
+
+memfix4: 531 min (8 h 51) in one process, 1.87 M swaps, 0 asserts / crashes / throws. The last ~6 h 45 were unattended in
+one place outside the level: heap flat at 2969 MB, 0 of 24 249 samples below 50 fps. Proves long idle stability at the
+highest arena seen; does NOT test further area loads. Recording: `switch/hwlogs/recording_memfix4_overnight_20261224.log`.
+
+Fix for §2g: `lsw_span_map` drains only for requests <= 32 MB (`LSW_DRAIN_MAX_REQUEST`), so a capture's failed 512 MB
+snapshot no longer strands ~250 MB. Smaller requests still drain and can still strand memory, but only when the
+alternative is a failed allocation. Build = `switch/builds_keep/lswtcs_memfix5.*`; not run on hardware yet. Test wanted:
+a long session across several area loads, without captures.
+
 ## 3. Owed work, in order
 
 1. ~~PGO~~ **done 17:45, no gain** (playbook §3.5, PORTING_60FPS §2.5): profile applied and verified, main thread
