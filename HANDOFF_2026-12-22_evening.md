@@ -234,6 +234,23 @@ snapshot no longer strands ~250 MB. Smaller requests still drain and can still s
 alternative is a failed allocation. Build = `switch/builds_keep/lswtcs_memfix5.*`; not run on hardware yet. Test wanted:
 a long session across several area loads, without captures.
 
+## 2i. Approved next task: stop rebuilding known shaders at every launch (2026-12-24)
+
+memfix5 is on the SD (CRC 23ADFF29) and in its memory test. ORDER: finish that test first, then this.
+
+Measured on this launch: 1411 saved programs queued, title at 10-24 fps while the queue drains (1177 left at 12 s, 161 at
+60 s), 60 fps once it is empty. Competition for the core or for the driver is suspected, not proven.
+
+User decision: saving BUILT shaders is a single exception to the no-cache rule, which otherwise stands.
+1. Measure Mesa's own disk cache first (`MESA_GLSL_CACHE_DIR=sdmc:/lswtcs/mesacache`, already on, effect unmeasured):
+   hit or miss for these programs, and what the remaining ~0.1 s each is spent on.
+2. Only if that is not enough: the dormant program-binary path (`LSWTCS_GLCACHE=1`, gl_backend.cpp ~356-398). It gave
+   ~2 s builds and a garbage title on 2026-10-08, cause unknown: find it before enabling. Contexts share one GPU channel
+   without locking, so check whether glGetProgramBinary on a worker submits GPU work.
+3. Fall back to a source build when an entry is missing, damaged or from another driver build. `g_driver_hash` exists:
+   check that it is part of the key. `program_binary_load` calls remove() on a bad entry: the user's rule is never delete
+   on the SD card, so overwrite instead. Consider one packed file instead of 1411 small ones.
+
 ## 3. Owed work, in order
 
 1. ~~PGO~~ **done 17:45, no gain** (playbook §3.5, PORTING_60FPS §2.5): profile applied and verified, main thread
