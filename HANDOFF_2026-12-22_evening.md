@@ -299,3 +299,21 @@ go-ahead, but nothing that may crash or stall the game while the user plays (no 
 launching; no `resdump_now`; no `get` over 1 MB mid-play). No autostart in playtests. Optimise for the hardware, not
 Eden. The PC build is the perf baseline; no cache as the fix. Keep printf traces until replaced. Commit only when
 asked. Keep a copy of every env you push (`get` + compare) since `env.txt` is read only at launch.
+
+### 2k. memfix5 bad_alloc after 2 h 39: one runaway frame (2026-12-24 14:27, OPEN)
+
+Log: `switch/hwlogs/recording_memfix5_oom_20261224.log` (local only). No capture and no USB `get` in this run.
+
+- In-use heap was flat at 2349 MB from about t=6564 to t=9767.6 (console uptime, s). It then went 2349 -> 2529 -> 2911 MB in 2 s
+  with no new guest swap, and `std::bad_alloc` was thrown on the CP thread (`gpu_record_draw_impl` <- `cp_pass2_run` <-
+  `geom_swap_packet` <- `pm4_extract_ib` <- `cp_thread_main`), then `abort()`.
+- Live at the throw, all CP-split / frame data: register journal `g_jr` 325 MB (one vector), `LswGpuDrawRec` list 111 MB
+  (1760 B each: capacity 65,536, so more than 32,768 draws in ONE frame; the frames just before had ~800), frame arena 91 MB,
+  event queue 18 MB. Not a slow leak, and not the case the compaction fixed: the walk queued all this before pass 2 ran.
+- Cause of the runaway UNKNOWN. Candidate, not shown: `pm4_process_ring_flat_impl` stops only at `pos == w`, so a read
+  position that steps past `w` re-walks stale ring entries for up to a lap (`steps < rbd`). Against it: a stale lap should
+  also contain old SWAP packets. Other candidate: a bad or repeated indirect buffer.
+- The `[RINGW]` lines go to the RAM trace, not to this log. Look on the SD for more before the next launch overwrites it.
+- Next: log the ring positions and the IB list (address, length, draws) when a frame passes ~8,000 draws or the journal
+  passes ~32 MB; fix the cause from that. (Heavy levels really do reach 4-12k draws, so 8,000 is a log threshold, not a cap.)
+- memfix5's emergency drain did not run (0 retried): the failed request was above its 32 MB limit.
