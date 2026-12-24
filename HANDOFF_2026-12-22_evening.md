@@ -206,6 +206,23 @@ Local files: `switch/hwlogs/capture_20261224_gascloud/` (hwlogs is gitignored: t
   those records are never logged or were dropped by the link: compare with stdout.log on the SD.
 * No cause established. First step: diff drawcap_297301 against 298231 for the floor and gas draws.
 
+## 2g. Heap at 2969 MB: my emergency drain strands ~250 MB, and captures trigger it (2026-12-24, overnight run)
+
+Out of the level at ~117 min the arena was 2969 MB (highest on any build) and did not drop; it never shrinks by design.
+Allocator report (`cmd report 1`): spans in use 809, huge 1596, thread caches 110, global cache 120, **slack 252 MB**
+(5 MB in the memfix2 report), 3 failed maps, 3 retried after a drain, 0 ok, 257 MB "freed".
+
+* The 3 failures match the 3 captures: each first tries a 512 MB heap snapshot (main.cpp ~388) and falls back to
+  writing live memory when that fails. They were not game allocations (inferred from the count, not logged per call).
+* Each failure ran `lsw_rp_release_caches`. `_rpmalloc_span_unmap` gives memory back to newlib only when EVERY span of a
+  master is unmapped. Spans of a partly used master are neither cached nor returned: they become slack, unusable until
+  the rest of that master is freed. Slack 252 MB ~ freed 257 MB. The caches then refilled from new maps, raising the arena.
+* So this run is NOT a clean measure of memfix4's memory use, and a crash tonight may be caused by the captures.
+
+Fix owed (not built): do not drain for requests the drain cannot satisfy (e.g. the 512 MB snapshot), and drain only
+whole masters; or drop the drain, it has never made a retry succeed. Then rerun a long session WITHOUT captures.
+The unattended run sits in one place, so it tests time, not area loads.
+
 ## 3. Owed work, in order
 
 1. ~~PGO~~ **done 17:45, no gain** (playbook §3.5, PORTING_60FPS §2.5): profile applied and verified, main thread
