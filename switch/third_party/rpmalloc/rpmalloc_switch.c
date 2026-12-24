@@ -31,6 +31,18 @@
 #define LSW_RPMALLOC_TID_TPIDRRO 1   /* thread id = tpidrro_el0 (tpidr_el0 is the same on every thread) */
 #define ENABLE_STATISTICS 1          /* per-heap live counts per size class / span class ([RPM] report) */
 #define LSW_RP_HORIZON 1   /* rpmalloc.c _rpmalloc_spin: yield the core instead of spinning (priority inversion, 2026-12-20) */
+/* Thread-cache caps (rpmalloc defaults 400 / 64 / 100 / 6 spans). 2026-12-22: after 1 h 55 in a level the process
+ * hit its memory ceiling (heap arena 2888 MB could not grow) with 212 MB sitting idle in 32 thread caches (47 + 45 MB
+ * on the two shader-compile workers alone), and std::bad_alloc ended the run. Smaller caches: 128 x 64 KB = 8 MB of
+ * small spans per heap, 40 per large class; the overflow goes to the global cache, which lsw_span_map() drains when a
+ * map fails (see there). The large cap must stay above LARGE_CLASS_COUNT / 2 = 31. */
+#define MAX_THREAD_SPAN_CACHE 128
+#define THREAD_SPAN_CACHE_TRANSFER 32
+#define MAX_THREAD_SPAN_LARGE_CACHE 32
+#define THREAD_SPAN_LARGE_CACHE_TRANSFER 4
+/* Adaptive: a heap's cache limit follows its recent high-water mark of spans in use instead of the fixed cap. 2026-12-23:
+ * with the fixed caps alone four heaps still held 26-29 MB each (large classes: 40 x 576 KB = 23 MB in one class). */
+#define ENABLE_ADAPTIVE_THREAD_CACHE 1
 #include "rpmalloc.c"
 #undef sysconf
 
@@ -40,14 +52,46 @@ extern char _start[];   /* NRO load base: offsets printed as +0x... match the EL
 
 /* ---- bytes taken from newlib (what mallinfo counts as "in use") ----------------------------------- */
 static uint64_t g_nl_mapped_bytes, g_nl_map_calls, g_nl_release_calls, g_nl_released_bytes, g_nl_map_fail;
+static uint64_t g_nl_map_retry, g_nl_map_retry_ok, g_nl_map_retry_freed;   /* maps that failed, were retried after a cache drain, and succeeded */
 #define LSW_ATOMIC_ADD(v, n) __atomic_add_fetch(&(v), (uint64_t)(n), __ATOMIC_RELAXED)
 #define LSW_ATOMIC_SUB(v, n) __atomic_sub_fetch(&(v), (uint64_t)(n), __ATOMIC_RELAXED)
 #define LSW_ATOMIC_LD(v) __atomic_load_n(&(v), __ATOMIC_RELAXED)
 
 #define LSW_SPAN_ALIGN ((size_t)64 * 1024)   /* rpmalloc's span size */
+/* The arena is at the process ceiling (newlib's malloc failed): give the idle allocator caches back to newlib so the
+ * retry can succeed. Only this thread's span caches and the global cache can be touched from here (other heaps are
+ * lock-free thread-private; the lower caps above keep them small). Runs inside rpmalloc on this thread's heap, so no
+ * printf (it may allocate): the counters show up in the [RPM] report. */
+static uint64_t lsw_rp_release_caches(void) {
+    uint64_t freed = 0;
+    heap_t* heap = get_thread_heap_raw();
+    if (heap) {
+        _rpmalloc_heap_cache_adopt_deferred(heap, 0);
+        for (size_t iclass = 0; iclass < LARGE_CLASS_COUNT; ++iclass) {
+            span_cache_t* sc = !iclass ? &heap->span_cache : (span_cache_t*)(heap->span_large_cache + (iclass - 1));
+            for (size_t i = 0; i < sc->count; ++i) { freed += (uint64_t)(iclass + 1) * _memory_span_size; _rpmalloc_span_unmap(sc->span[i]); }
+            sc->count = 0;
+        }
+    }
+#if ENABLE_GLOBAL_CACHE
+    for (size_t k = 0; k < LARGE_CLASS_COUNT; ++k) {
+        global_cache_t* gc = &_memory_span_cache[k];
+        freed += (uint64_t)gc->count * (k + 1) * _memory_span_size;   /* the overflow list is not counted */
+        _rpmalloc_global_cache_finalize(gc);
+    }
+#endif
+    return freed;
+}
 static void* lsw_span_map(size_t size, size_t* offset) {
     char* p = (char*)__real__malloc_r(_REENT, size + LSW_SPAN_ALIGN);
-    if (!p) { *offset = 0; LSW_ATOMIC_ADD(g_nl_map_fail, 1); return 0; }
+    if (!p) {
+        LSW_ATOMIC_ADD(g_nl_map_fail, 1);
+        LSW_ATOMIC_ADD(g_nl_map_retry, 1);
+        LSW_ATOMIC_ADD(g_nl_map_retry_freed, lsw_rp_release_caches());
+        p = (char*)__real__malloc_r(_REENT, size + LSW_SPAN_ALIGN);
+        if (p) LSW_ATOMIC_ADD(g_nl_map_retry_ok, 1);
+    }
+    if (!p) { *offset = 0; return 0; }
     LSW_ATOMIC_ADD(g_nl_mapped_bytes, size + LSW_SPAN_ALIGN);
     LSW_ATOMIC_ADD(g_nl_map_calls, 1);
     char* a = (char*)(((uintptr_t)p + LSW_SPAN_ALIGN - 1) & ~(uintptr_t)(LSW_SPAN_ALIGN - 1));
@@ -286,11 +330,13 @@ void lsw_rpmalloc_report(int level) {
     lsw_big_lock();
     const uint64_t big_bytes = g_big_bytes; const uint32_t big_n = g_big_count, big_drop = g_big_drops, big_miss = g_big_miss;
     lsw_big_unlock();
-    printf("[RPM] newlib-mapped %u MB (%llu maps, %llu releases, %llu failed) | rp mapped %u MB (peak %u) = spans in use %u MB "
+    printf("[RPM] newlib-mapped %u MB (%llu maps, %llu releases, %llu failed, %llu retried after a cache drain: %llu ok, %llu MB freed) | rp mapped %u MB (peak %u) = spans in use %u MB "
            "(small/med live %u MB) + huge %u MB (peak %u) + thread cache %u MB + global cache %u MB + reserved %u MB + slack %lld MB "
            "| masters %d, deferred spans %llu, heaps %d | big live %u (%u MB, %u drops, %u misses)\n",
            mb(nl), (unsigned long long)LSW_ATOMIC_LD(g_nl_map_calls), (unsigned long long)LSW_ATOMIC_LD(g_nl_release_calls),
-           (unsigned long long)LSW_ATOMIC_LD(g_nl_map_fail), mb(gs.mapped), mb(gs.mapped_peak), mb(use_bytes), mb(live_sc),
+           (unsigned long long)LSW_ATOMIC_LD(g_nl_map_fail), (unsigned long long)LSW_ATOMIC_LD(g_nl_map_retry),
+           (unsigned long long)LSW_ATOMIC_LD(g_nl_map_retry_ok), (unsigned long long)(LSW_ATOMIC_LD(g_nl_map_retry_freed) >> 20),
+           mb(gs.mapped), mb(gs.mapped_peak), mb(use_bytes), mb(live_sc),
            mb(gs.huge_alloc), mb(gs.huge_alloc_peak), mb(tc_bytes), mb(gc_bytes), mb(reserved_bytes), (long long)(slack >> 20),
            atomic_load32(&_master_spans), (unsigned long long)deferred_spans, heaps, big_n, mb(big_bytes), big_drop, big_miss);
     if (level < 1) return;

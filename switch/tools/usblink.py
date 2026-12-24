@@ -5,7 +5,7 @@ Setup once: pip install pyusb libusb-package; with the game running and the cabl
 to the "libnx usbComms" device (057E:3000) with Zadig (Options > List All Devices). DBI must not be running.
 
   usblink.py                      interactive: live log + a stats line each second, type commands, Ctrl-C to quit
-  usblink.py tail [--no-stats]    live log only (and stats unless --no-stats)
+  usblink.py tail [--once] [--no-stats]    live log only (and stats unless --no-stats)
   usblink.py stats                stats lines only
   usblink.py cmd <words...>       one command, print the reply   (hello, ping, shot, resdump, report 1, threads,
                                                                   set NAME=VALUE, env, ls [dir], flush)
@@ -14,7 +14,7 @@ to the "libnx usbComms" device (057E:3000) with Zadig (Options > List All Device
   usblink.py get <name> [local]   pull sdmc:/lswtcs/<name>
   usblink.py restart              relaunch the title through the system (runs the lswtcs.nro now on the SD), wait
                                   for the console to come back, then stream the new session's log
-  usblink.py deploy <nro>         put + restart + stream: a build goes from the PC to running without touching the console
+  usblink.py deploy <nro> [name]  put as lswtcs.nro (or [name]) + restart + stream: a build goes from the PC to running without touching the console
   usblink.py pad <buttons> <ms> [--l x y] [--r x y]
                                   inject input: Switch buttons joined with + (A B X Y L R ZL ZR PLUS MINUS UP DOWN LEFT
                                   RIGHT LSTICK RSTICK, or none), held for ms; sticks -1..1, y up
@@ -406,7 +406,9 @@ def main(argv):
         link = Link(show_log=not quiet, show_stats=False)
         if mode == "deploy":
             local = argv[1]
-            link.put(local, argv[2] if len(argv) > 2 else os.path.basename(local))
+            # The title always loads lswtcs.nro: a build kept under another name (builds_keep/lswtcs_memfix.nro) must
+            # still land there, or the restart runs the old binary (2026-12-22). A third argument overrides.
+            link.put(local, argv[2] if len(argv) > 2 else "lswtcs.nro")
         link = restart_and_follow(link, quiet)
         try:
             while link.alive:
@@ -471,8 +473,22 @@ def main(argv):
                     link.cmd(line, wait=False)
         threading.Thread(target=stdin_loop, daemon=True).start()
     try:
-        while link.alive:
-            time.sleep(0.5)
+        while True:
+            while link.alive:
+                time.sleep(0.5)
+            # tail: the link dies when the cable is pulled or the console re-enumerates; keep recording across it
+            # (2026-12-23: two sessions lost their tail to a pipe error). --once restores the old exit.
+            if mode != "tail" or "--once" in argv:
+                break
+            link.close()
+            print("\n[usblink] link lost; reconnecting (Ctrl-C to stop)...", file=sys.stderr)
+            while True:
+                time.sleep(2.0)
+                try:
+                    link = Link(show_log=True, show_stats="--no-stats" not in argv)
+                    break
+                except SystemExit as e:   # no device / no answer yet: keep trying
+                    print(f"[usblink] still waiting: {e}", file=sys.stderr)
     except KeyboardInterrupt:
         pass
     link.close()

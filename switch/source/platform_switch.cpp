@@ -785,8 +785,12 @@ static void log_backtrace(const char* tag) {
     fflush(stdout);
 }
 extern "C" [[noreturn]] void __real___cxa_throw(void*, std::type_info*, void (*)(void*));
+extern "C" void lsw_usblink_flush_sd();   // usb_link.cpp: fsync the SD copy of the log
 extern "C" [[noreturn]] void __wrap___cxa_throw(void* obj, std::type_info* type, void (*dtor)(void*)) {
     printf("[NX] C++ throw of %s\n", type ? type->name() : "?");
+    // Backtrace first: the 2026-12-22 bad_alloc log ended inside the [RPM] report (the process died before the next
+    // SD flush), so the thrower was never seen. Then the heap picture, then an explicit sync.
+    log_backtrace("throw");
     if (type && *type == typeid(std::bad_alloc)) {
         uint64_t arena, used, fr;
         lsw_heap_stats(&arena, &used, &fr);
@@ -799,7 +803,8 @@ extern "C" [[noreturn]] void __wrap___cxa_throw(void* obj, std::type_info* type,
         fflush(stdout);
         lsw_rpmalloc_report(2);   // full breakdown + top 40 call sites + rpmalloc's per-heap dump
     }
-    log_backtrace("throw");
+    fflush(stdout);
+    lsw_usblink_flush_sd();
     __real___cxa_throw(obj, type, dtor);
 }
 

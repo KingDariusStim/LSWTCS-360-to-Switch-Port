@@ -99,6 +99,36 @@ the heap could not grow. Log: `switch/hwlogs/mtp_20261222_wrap/stdout.log` (pull
 - Related: memory `bad_alloc_long_session.md` (the 2026-11-05 ucode-memo leak was a different, fixed bad_alloc;
   this one is the level working set + caches against a 2.9 GB arena).
 
+## 2c. Second bad_alloc, 2026-12-23 ~00:3x, with the thrower this time (fix built 01:5x)
+
+The first fix build (22:59: rpmalloc caps 128/40 + cache drain on map failure, journal shrink at drain, backtrace
+before the heap report) sat at the title for 2 h with the heap flat at 2271 MB, then the USB link dropped at 01:05
+and the guest posted no swap for 247 s (hang.log t=21099: main guest thread in svcSleepThread via sub_824AAD80, the
+rest in condvar waits; looks like sleep mode / a USB drop, no crash line); the user rebooted. The next run threw
+std::bad_alloc ~5 min into a level (18 578 guest swaps). The backtrace now reached the card
+(`switch/hwlogs/mtp_20261223_crash/stdout_prev.log`):
+
+- **Thrower: `pm4_extract_ib` -> `jrn()` -> `std::vector<uint32_t>::insert` on the CP thread** (`kernel_stubs.cpp:5483`,
+  `cp_thread_main`): the register journal `g_jr` was 127 MB live and its doubling asked newlib for ~254 MB. Arena 2884
+  MB, in use 2750, free 134 MB; the cache drain freed 43 MB (this thread's + global) and the retry still failed:
+  `1 failed, 1 retried after a cache drain: 0 ok, 43 MB freed`. Thread caches were still 122 MB (heaps 11/17/32/31
+  at 26-29 MB each: the large-class caps, 40 x 576 KB = 23 MB in one class).
+- **Why the journal grows:** `cp_pass2_run` erased the consumed prefix of `g_jr` / `g_ev` / `g_side` only when the
+  event queue was fully drained. With two frames in flight the queue stays non-empty for seconds in a level, so the
+  journal (~400 KB a frame) grows monotonically; the shrink at drain worked (8 x "16379 KB -> 256 KB" at the title)
+  but never ran in the level.
+- **Fix (build 2026-12-23 01:5x, `switch/builds_keep/lswtcs_memfix2.*`):** compaction in the non-drained case too:
+  when more than 1 M dwords are consumed or more than 4096 events, erase the consumed prefix and rebase the pending
+  events' `jend` / `side_off` (same thread as the walk, nothing appended meanwhile); prints `[CPSPLIT] journal
+  compacted while N event(s) pending` (first 4). rpmalloc: `ENABLE_ADAPTIVE_THREAD_CACHE 1` (cache limit follows the
+  heap's recent high-water mark) and the large cap 40 -> 32.
+- **Verified 2026-12-23 evening (one full level, ~15 min, build lswtcs_memfix2 on the SD):** 0 throws / hangs; arena
+  2613 MB after the load -> 2651 MB at the level's end (all textures: 752 -> 1013, 190 MB, no evictions yet); the
+  journal compacted while 800-1210 events were pending (2-3 MB each time) instead of growing to 127 MB; fps median
+  54.7, p10 41.7. The `[RPM]` thread-cache figure after the change is still to be read (`usblink.py cmd report 1` at
+  a menu). The USB cable is flaky (four pipe errors in one evening): `usblink.py tail` now reconnects by itself.
+- Texture eviction (`LSWTCS_GLTEXMB`, default 192 MB) will start in longer sessions: watch for stutter from re-decodes.
+
 ## 3. Owed work, in order
 
 1. ~~PGO~~ **done 17:45, no gain** (playbook §3.5, PORTING_60FPS §2.5): profile applied and verified, main thread
@@ -117,8 +147,8 @@ the heap could not grow. Log: `switch/hwlogs/mtp_20261222_wrap/stdout.log` (pull
    while the user sits at the title; fix order = pause workers during a replay, one worker until the first load.
 5. **Periodic 100-150 ms hitch** every 30-40 s in the hub (stutter handoff §2.3b, playbook §5.3): not the SD log;
    next capture is the stall split at `LSWTCS_GLSTALLMS=80`.
-6. **bad_alloc after ~2 h in a level (§2b):** map_fail_callback cache drain + lower rpmalloc cache caps, `g_jr`
-   shrink, texture eviction. Reproduce with `[NXMEM] swap:` lines (every 1200 swaps) in a long level session.
+6. **bad_alloc (§2b, §2c):** fixes built (cache caps + drain, journal compaction, adaptive cache); verification in a
+   level session owed. Texture eviction (341 MB mesa-side, 0 evicted) still untouched.
 7. Relink with the unique-program `[GLWAIT]` count (see §2) before the next stutter recording.
 8. GPU: zero-copy resolves, post-chain pass pricing, `LSWTCS_GLFLUSHN` A/B (playbook §4, §6).
 9. Clocks (GPU 921 / EMC 1600) remain the user's decision; do not set `LSWTCS_CLK_*` without their go-ahead.

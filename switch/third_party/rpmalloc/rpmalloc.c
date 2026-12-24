@@ -377,14 +377,22 @@ static FORCEINLINE int     atomic_cas_ptr(atomicptr_t* dst, void* val, void* ref
 #define LARGE_SIZE_LIMIT          ((LARGE_CLASS_COUNT * _memory_span_size) - SPAN_HEADER_SIZE)
 //! Size of a span header (must be a multiple of SMALL_GRANULARITY and a power of two)
 #define SPAN_HEADER_SIZE          128
-//! Number of spans in thread cache
+//! Number of spans in thread cache (LSWTCS: #ifndef guards so rpmalloc_switch.c can lower the caps)
+#ifndef MAX_THREAD_SPAN_CACHE
 #define MAX_THREAD_SPAN_CACHE     400
+#endif
 //! Number of spans to transfer between thread and global cache
+#ifndef THREAD_SPAN_CACHE_TRANSFER
 #define THREAD_SPAN_CACHE_TRANSFER 64
+#endif
 //! Number of spans in thread cache for large spans (must be greater than LARGE_CLASS_COUNT / 2)
+#ifndef MAX_THREAD_SPAN_LARGE_CACHE
 #define MAX_THREAD_SPAN_LARGE_CACHE 100
+#endif
 //! Number of spans to transfer between thread and global cache for large spans
+#ifndef THREAD_SPAN_LARGE_CACHE_TRANSFER
 #define THREAD_SPAN_LARGE_CACHE_TRANSFER 6
+#endif
 
 _Static_assert((SMALL_GRANULARITY & (SMALL_GRANULARITY - 1)) == 0, "Small granularity must be power of two");
 _Static_assert((SPAN_HEADER_SIZE & (SPAN_HEADER_SIZE - 1)) == 0, "Span header size must be power of two");

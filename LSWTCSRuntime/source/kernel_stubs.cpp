@@ -4873,9 +4873,39 @@ static void cp_pass2_run(int mode) {
     }
     g_p2_vs_addr = g_vs_addr; g_p2_vs_size = g_vs_size; g_p2_ps_addr = g_ps_addr; g_p2_ps_size = g_ps_size; g_p2_dirty = g_cb_dirty;
     g_xe_regs = w_regs; g_vs_addr = w_vs; g_vs_size = w_vss; g_ps_addr = w_ps; g_ps_size = w_pss; g_cb_dirty = w_dirty;
+    // Give the journal's buffer back once it is far too big: erase() keeps the capacity, and one bad frame left a 148 MB
+    // journal for the rest of a 2 h session (2026-12-22, part of the bad_alloc at the memory ceiling).
+    auto shrink_jr = [] {
+        if (g_jr.capacity() > (1u << 20) && g_jr.capacity() > 4 * g_jr.size() + (1u << 18)) {
+            static int shown = 0;
+            const size_t before = g_jr.capacity();
+            std::vector<uint32_t> t; t.reserve(std::max<size_t>(2 * g_jr.size(), 1u << 16)); t.assign(g_jr.begin(), g_jr.end());
+            g_jr.swap(t);
+            if (shown++ < 8) printf("[CPSPLIT] register journal shrunk %zu KB -> %zu KB (%zu KB live)\n", before * 4 / 1024, g_jr.capacity() * 4 / 1024, g_jr.size() * 4 / 1024);
+        }
+    };
     if (g_ev_head >= g_ev.size()) {   // drained: the journal keeps what was written after the last event
         g_ev.clear(); g_ev_head = 0; g_side.clear();
         g_jr.erase(g_jr.begin(), g_jr.begin() + std::min(g_jr_head, g_jr.size())); g_jr_head = 0;
+        shrink_jr();
+    } else if (g_ev_head && (g_jr_head > (1u << 20) || g_ev_head > 4096)) {
+        // Not drained, and it may stay that way for seconds in a level (two frames in flight keep the queue non-empty):
+        // drop the consumed prefix anyway, rebasing the pending events' journal and side-buffer offsets. 2026-12-23: the
+        // journal reached 127 MB this way and its doubling asked newlib for 254 MB -> std::bad_alloc on the CP thread.
+        const size_t jcut = std::min(g_jr_head, g_jr.size());
+        size_t scut = g_side.size();
+        for (size_t i = g_ev_head; i < g_ev.size(); ++i) if (g_ev[i].side_len) scut = std::min<size_t>(scut, g_ev[i].side_off);
+        for (size_t i = g_ev_head; i < g_ev.size(); ++i) {
+            CpSplitEv& e = g_ev[i];
+            e.jend = e.jend > jcut ? uint32_t(e.jend - jcut) : 0u;
+            if (e.side_len) e.side_off -= uint32_t(scut);
+        }
+        g_jr.erase(g_jr.begin(), g_jr.begin() + jcut); g_jr_head -= jcut;
+        g_side.erase(g_side.begin(), g_side.begin() + scut);
+        g_ev.erase(g_ev.begin(), g_ev.begin() + g_ev_head); g_ev_head = 0;
+        static int shown = 0;
+        if (shown++ < 4) printf("[CPSPLIT] journal compacted while %zu event(s) pending: dropped %zu KB of journal, %zu KB of side data\n", g_ev.size(), jcut * 4 / 1024, scut / 1024);
+        shrink_jr();
     }
     cpev('p', n, uint32_t(g_ev.size() - g_ev_head), g_sched_id);
     if (lower) lsw_cp_thread_prio(prio1);
