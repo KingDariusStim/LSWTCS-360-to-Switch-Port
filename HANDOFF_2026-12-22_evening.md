@@ -251,6 +251,23 @@ User decision: saving BUILT shaders is a single exception to the no-cache rule, 
    check that it is part of the key. `program_binary_load` calls remove() on a bad entry: the user's rule is never delete
    on the SD card, so overwrite instead. Consider one packed file instead of 1411 small ones.
 
+## 2j. memfix5 run died during a USB `get` right after a capture (2026-12-24 11:42)
+
+Atmosphere fatal screen, all registers zero (user; error code not known). NOT the memory test's verdict: interrupted.
+* Timeline: ~49 min at the title, then a level; capture at t~50056; game back at 32 fps by t=50130; the assistant ran
+  `usblink.py get` on 26 capture files from 11:42:06; the link died 11:42:11 after 10 files (~21 MB). The SD log ends
+  at about the same moment: no [CRASH], assert, throw or abort, and only one capture request.
+* Suspect: the file transfer while the game runs. Same family as the two 2026-12-20 freezes after a `get` (playbook
+  §5.8), but that is timing, not proof; the capture just before it is also a candidate. Earlier today three such pulls
+  on memfix4 (25-26 files each) were fine.
+* No matching Atmosphere report on the SD. fatal_reports has two old lswtcs ones; 01767371062 is 2345-0008 with
+  all-zero registers (older than the 2026-11-28 reports): do not mistake it for this crash.
+* RULE until understood: no `get` from a running game. Pull captures over MTP with the game closed.
+* Heap: 2586 MB arena before the capture, 2573 in use. The 512 MB snapshot fitted, so the arena went to 3110 with
+  ~520 free afterwards. After any capture judge the IN-USE figure, not the arena. Snapshot succeeded = the memfix5
+  drain gate was not exercised.
+Files: `switch/hwlogs/mtp_20261224_memfix5_crash/`, capture (Endor cutscene) in `switch/hwlogs/capture_20261224_memfix5/`.
+
 ## 3. Owed work, in order
 
 1. ~~PGO~~ **done 17:45, no gain** (playbook §3.5, PORTING_60FPS §2.5): profile applied and verified, main thread
