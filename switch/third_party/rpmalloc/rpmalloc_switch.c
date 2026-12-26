@@ -117,8 +117,30 @@ static void lsw_span_unmap(void* address, size_t size, size_t offset, size_t rel
 }
 
 /* ENABLE_ASSERTS: rpmalloc found an inconsistency. Say which, then abort (the [NX] abort hook prints a backtrace). */
+static uint64_t g_cu_foreign, g_cu_other_heap;   /* cache uses by a thread that is not the heap's owner / is, but has another heap (reused thread id) */
+static int32_t g_cu_foreign_heap, g_cu_other_id;
+static uintptr_t g_cu_foreign_tid, g_cu_foreign_owner;
+static struct { int32_t heap, mine; uint32_t span_count, count; uintptr_t tid, owner; } g_cu_bad;
+static void lsw_note_cache_use(heap_t* heap, size_t span_count, uint32_t count, int refill) {   /* inside the allocator: no printf */
+    const uintptr_t tid = get_thread_id();
+    heap_t* mine = get_thread_heap_raw();
+    if (UNEXPECTED(heap != mine)) {
+        if (heap->owner_thread != tid) {
+            LSW_ATOMIC_ADD(g_cu_foreign, 1);
+            g_cu_foreign_heap = heap->id; g_cu_foreign_tid = tid; g_cu_foreign_owner = heap->owner_thread;
+        } else { LSW_ATOMIC_ADD(g_cu_other_heap, 1); g_cu_other_id = heap->id; }
+    }
+    if (UNEXPECTED(refill && count)) {
+        g_cu_bad.heap = heap->id; g_cu_bad.mine = mine ? mine->id : -1; g_cu_bad.span_count = (uint32_t)span_count;
+        g_cu_bad.count = count; g_cu_bad.tid = tid; g_cu_bad.owner = heap->owner_thread;
+    }
+}
 static void lsw_rp_error(const char* message) {
     printf("[RPM] ASSERT: %s\n", message);
+    printf("[RPM] refill: heap %d (this thread's %d), class %u spans, count %u (0x%X), thread %llx, owner %llx | caches used by a non-owner %llu times (last: heap %d, thread %llx, owner %llx), "
+           "by a reused thread id %llu times (last heap %d)\n", g_cu_bad.heap, g_cu_bad.mine, g_cu_bad.span_count, g_cu_bad.count, g_cu_bad.count,
+           (unsigned long long)g_cu_bad.tid, (unsigned long long)g_cu_bad.owner, (unsigned long long)g_cu_foreign, g_cu_foreign_heap,
+           (unsigned long long)g_cu_foreign_tid, (unsigned long long)g_cu_foreign_owner, (unsigned long long)g_cu_other_heap, g_cu_other_id);
     fflush(stdout);
     abort();
 }

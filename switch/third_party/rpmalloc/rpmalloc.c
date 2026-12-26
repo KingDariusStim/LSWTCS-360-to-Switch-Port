@@ -1738,11 +1738,20 @@ lsw_large_cache_limit(size_t span_count) {
 	if (bylimit < 2) bylimit = 2;
 	if (cache_limit > bylimit) cache_limit = bylimit;
 #endif
+	/* Never below 2, the smallest transfer: with MAX_THREAD_SPAN_LARGE_CACHE 32 the classes of 62 and 63 spans (~4 MB) got
+	 * limit 1, so the insert moved 2 spans out of a cache of 1: remain_count wrapped to -1, the count field itself (0x1) went
+	 * to the global cache as a span pointer and the count became SIZE_MAX ("Thread cache not empty", 2026-12-26). */
+	if (cache_limit < 2) cache_limit = 2;
 	return cache_limit;
 }
 
+/* LSWTCS 2026-12-26: who touches a heap's span caches (rpmalloc_switch.c). The caches are lock-free and private to the owner:
+ * a second thread in them, or a count nobody can have written, is what the "Thread cache not empty" stop was about. */
+static void lsw_note_cache_use(heap_t* heap, size_t span_count, uint32_t count, int refill);
+
 static void
 _rpmalloc_heap_cache_insert(heap_t* heap, span_t* span) {
+	lsw_note_cache_use(heap, span->span_count, 0, 0);
 	if (UNEXPECTED(heap->finalize != 0)) {
 		_rpmalloc_span_unmap(span);
 		_rpmalloc_heap_global_finalize(heap);
@@ -1847,6 +1856,7 @@ _rpmalloc_heap_global_cache_extract(heap_t* heap, size_t span_count) {
 		wanted_count = THREAD_SPAN_LARGE_CACHE_TRANSFER;
 		{ const size_t lim = lsw_large_cache_limit(span_count); if (wanted_count > lim) wanted_count = lim; }   /* LSWTCS */
 	}
+	lsw_note_cache_use(heap, span_count, (uint32_t)span_cache->count, 1);
 	rpmalloc_assert(span_cache->count == 0, "Thread cache not empty at global refill");
 	span_cache->count = _rpmalloc_global_cache_extract_spans(span_cache->span, span_count, wanted_count);
 	if (span_cache->count) {

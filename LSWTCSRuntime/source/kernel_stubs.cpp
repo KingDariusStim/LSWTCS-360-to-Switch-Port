@@ -4992,6 +4992,14 @@ static bool ibshm_on() {
     return false;
 #endif
 }
+// RB_DEPTHCONTROL as the hardware applies it: with the depth test off (bit 1) the write bit (bit 2) does nothing, as in
+// D3D and Xenia. The game draws its sky and backdrops first with test off and write left on; writing their depth hid the
+// scenery behind them (episode 6 level 3 cutscene, capture 2026-12-26). LSWTCS_ZWRITENOTEST=1 = the old behaviour (A/B).
+static uint32_t xe_depthcontrol() {
+    static const bool old = [] { const char* e = getenv("LSWTCS_ZWRITENOTEST"); return e && e[0] == '1'; }();
+    const uint32_t dc = g_xe_regs[0x2200];
+    return (dc & 2u) || old ? dc : dc & ~4u;
+}
 // CP split, pass 1 of a draw packet: the shaders as loaded now, the vertex pages and the indices into the walk's frame.
 static bool cp_draw_pass1(CpSplitEv& ev, const uint8_t* inline_idx, uint32_t inline_words) {
     uint32_t topo, gs_type; bool fan;
@@ -5070,7 +5078,7 @@ static bool gpu_record_draw_impl(uint32_t initiator, uint32_t dma_base, uint32_t
     // Null draws (LSWTCS_NULLDRAW=0 keeps them): no pixel shader, a vertex shader that fetches and exports nothing
     // (gl_bridge vs_null: a constant position) and no depth or stencil write: nothing can reach memory. The hub issues
     // 72 one-vertex point draws a frame of this kind (GPU 0.5 ms as [GLGPU] points, plus their record and replay, 2026-12-22).
-    if (d.vs_null && !d.ps_dxbc && !(g_xe_regs[0x2200] & 0x5u)) {   // RB_DEPTHCONTROL: stencil_enable | z_write_enable
+    if (d.vs_null && !d.ps_dxbc && !(xe_depthcontrol() & 0x5u)) {   // RB_DEPTHCONTROL: stencil_enable | z_write_enable
         static const bool skip = [] { const char* e = getenv("LSWTCS_NULLDRAW"); return !(e && e[0] == '0'); }();
         if (skip) { ++g_null_draws_skipped; return true; }
     }
@@ -5330,7 +5338,7 @@ static bool gpu_record_draw_impl(uint32_t initiator, uint32_t dma_base, uint32_t
       r.ps_rt_mask = d.ps_dxbc ? d.ps_color_targets : 0; }
     r.ps_writes_depth = d.ps_writes_depth;
     r.stencil_ref = g_xe_regs[0x210D]; r.stencil_ref_bf = g_xe_regs[0x210C];
-    r.depthcontrol = g_xe_regs[0x2200]; r.sc_mode_cntl = g_xe_regs[0x2205];
+    r.depthcontrol = xe_depthcontrol(); r.sc_mode_cntl = g_xe_regs[0x2205];
     memcpy(r.viewport, d.viewport, sizeof(r.viewport)); memcpy(r.scissor, d.scissor, sizeof(r.scissor));
     r.ps_tex_count = d.ps_tex_count; r.ps_smp_count = d.ps_smp_count;
     r.vs_tex_count = d.vs_tex_count; r.vs_smp_count = d.vs_smp_count;

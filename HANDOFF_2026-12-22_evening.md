@@ -362,3 +362,28 @@ Next: after the memory test, one run with NVCACHE=0, then =1 twice (the first fi
   `lswtcs_shaderstore2` (CRC 8D12F8C2) = on the SD as lswtcs.nro, with `LSWTCS_NVCACHE=1` in env.txt.
 - The framewatch memory test was stopped at ~33 min on the user's request (2399 MB flat, no reports); it restarts on this build.
 - Still open: hub entry on the console, the scene hold, program 1FA9C7B4356C9ADB (saved without a pixel shader main).
+
+## 2m. Two fixes from the 2026-12-26 01:01 capture: backdrop over the scenery, and the allocator stop at 01:02
+
+Build: `switch/builds_keep/lswtcs_depthfix.*`. Capture: `switch/hwlogs/capture_20261226_wallpaper/` (gitignored; guest RAM included).
+
+**Backdrop drawn over the scenery (episode 6 level 3 cutscene; user: older than the recent work).**
+- In the depth buffer the forest backdrop is nearer than the trees and ground, so the scenery behind it failed the depth test.
+- Draws #6-#8 (sky, backdrops) have RB_DEPTHCONTROL 00700734: test OFF (bit 1), write ON (bit 2). Our GL backend and the PC
+  D3D12 path both treated that as "always pass and write". Xenia writes no depth when the test is off (pipeline_cache.cc,
+  "always pass, and don't modify the stored depth"), as D3D does.
+- Fix: `xe_depthcontrol()` in kernel_stubs.cpp clears the write bit when the test is off, at record time, so both renderers
+  get it. `LSWTCS_ZWRITENOTEST=1` = old behaviour (A/B).
+- In all saved captures this state appears only on sky / backdrop draws; depth clears have the test on.
+- NOT yet seen fixed in that cutscene on the console.
+
+**`[RPM] ASSERT: Thread cache not empty at global refill`, ~15 s after the capture.**
+- Cause: `MAX_THREAD_SPAN_LARGE_CACHE 32` (memfix2, 46713b0) makes the thread-cache limit `32 - span_count / 2` = 1 for blocks
+  of 62 and 63 spans (~4 MB). The insert always moves at least 2 spans, so `remain_count` wrapped to -1: the count field (0x1)
+  went to the global cache as a span pointer and the count became SIZE_MAX.
+- Any free of a ~3.9-4 MB block triggers it. Which block it was on the console is not known.
+- Proof on the PC with the real rpmalloc.c and the same settings: old code crashes at 62 and at 63 spans, 2..61 fine;
+  fixed code passes 2..63. Fix: the limit is never below 2.
+- memfix3's span pointer 0x1 (2e) has the same signature, but it was requested at 32 spans: link not proven.
+- The assert text now also prints heap, count, owner and thread.
+- The runaway frame of 2k is a different problem and still open.
