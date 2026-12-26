@@ -323,3 +323,27 @@ The console was unattended, idling in a level (~720-950 draws a replay in the la
 `lswtcs_framewatch` (sha256 901ee8e7..., on the SD as lswtcs.nro since 2026-12-26 00:18) = memfix5 + `[FRAMEWATCH]` logging:
 at 16,000 draws in one frame or a 64 MB journal (doubling after each report, 12 reports at most) it prints the ring position,
 write pointer, IBs since the SWAP grouped by address, and the last 40 IBs / SWAPs. Logging only: the crash is NOT fixed.
+
+### 2l. Slow title, hub drawn piece by piece: ordering, scene hold, finished-shader store (2026-12-26, NOT on the console yet)
+
+- Cause of the piece-by-piece hub: `LSWTCS_GLWAITMS=40` (since 316277d, 12-22) sends frames out without the draws whose
+  program is not built; the hub was entered with ~24 of its programs behind ~340 others. The boot queue followed folder order.
+- Title at 10-20 fps until the queue is empty: the render thread is mostly IDLE there, so the background builds slow the
+  guest / CP side. Mechanism not measured. Ordering alone will not cure it; less build work should.
+- Mesa's own cache and GL program binaries stop at TGSI: `nv50_ir_generate_code` ran for every shader at every boot.
+
+New in `lswtcs_shaderstore` (sha256 6b207d9f..., builds_keep; includes [FRAMEWATCH]):
+- `glprogs_first.txt` (`LSWTCS_GLPROGFIRST`, on): programs in first-use order; queued first, workers start before the other
+  sources are read.
+- `LSWTCS_GLSCENEHOLD=4000` ms (on): a frame with 8+ programs and 25 % of its draws missing right after a load is held.
+- `LSWTCS_GLWORKER1=0` (compile worker 1 back on core 0) and `LSWTCS_GLBGPAUSE=<%>`: A/B knobs, default off.
+- Finished Maxwell code in `nvcache.bin` (`switch/source/nv_cache.cpp` + `switch/mesa/mesa_nvcache_edits.py`; user decision:
+  quick shaders generated on demand, slow ones read from the SD if reading is faster). Stored if generating took >= 3 ms and
+  >= 2x the average read. **`LSWTCS_NVCACHE=1` turns it on; default 0 = measure only.** Append-only, nothing deleted.
+- The boot loader no longer remove()s unreadable program-list files (never delete on the SD).
+
+Eden (216 programs, Mesa cache warm): worker time 17.6 s off -> 3.9 s with stored code; read avg 1.1-1.7 ms, ~31 ms saved
+per read; ~2 MB for ~250 shaders; title frame 1741 pixel-identical on / off; hub reached, 59 first-needed programs, no
+partial frames on the second run. NOT tested: the scene hold (never triggered), anything on the console (SD read speed,
+title fps), NVCACHE over a level.
+Next: after the memory test, one run with NVCACHE=0, then =1 twice (the first fills the file).

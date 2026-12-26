@@ -286,7 +286,7 @@ uint64_t g_driver_hash = 0;
 constexpr uint32_t kProgMagic = 0x5057534Cu, kProgVersion = 1;   // "LSWP" binary file
 constexpr uint32_t kSrcMagic = 0x5357534Cu;                        // "LSWS" source file
 
-struct ProgSources { std::string vs, ps, gs; bool save = false; };   // ps/gs empty = none; save = new this session, write it to the program list
+struct ProgSources { std::string vs, ps, gs; bool save = false, first = false; };   // ps/gs empty = none; save = new this session, write it to the program list
 enum ProgState : uint8_t { kProgQueued, kProgReady, kProgFailed };
 // builder: -1 = queued, 0/1 = the compile worker building it, 2 = the render thread; t_start = when it was taken.
 struct ProgEntry { ProgState state = kProgQueued; GLuint prog = 0; bool requested = false; int8_t builder = -1; uint64_t t_start = 0; };
@@ -345,6 +345,25 @@ bool prog_list_on() {
 int prog_save_mode() {
     static const int mode = [] { const char* e = getenv("LSWTCS_GLPROGSAVE"); return e ? atoi(e) : 1; }();
     return mode;
+}
+
+// First-needed list (LSWTCS_GLPROGFIRST, default on): the content keys in the order the game first drew with them (title,
+// then hub), rewritten once a session. The next boot queues those programs first and starts the workers before it reads the
+// other ~1400 sources; the queue used to follow the folder's order, so the hub was entered with ~24 of its programs still
+// behind 340 others and came in object by object (2026-12-26). It holds keys only: every program is still built each boot.
+#define LSW_PROGFIRST_FILE "glprogs_first.txt"
+constexpr size_t kFirstMax = 256;
+std::vector<uint64_t> g_first_seen;          // render thread: this session's order
+std::vector<uint64_t> g_first_old;           // boot: the previous list
+std::vector<uint64_t> g_first_write;         // under g_prog_mtx: handed to a compile worker, which writes the file
+bool g_first_handed = false;                 // render thread
+bool prog_first_on() { static const bool on = env_on("LSWTCS_GLPROGFIRST", true); return on; }
+void prog_first_write(const std::vector<uint64_t>& keys) {
+    FILE* f = fopen(LSW_PROGFIRST_FILE, "w");   // replaced in place; a cut-off file only shortens the list
+    if (!f) return;
+    for (uint64_t k : keys) fprintf(f, "%016llX\n", (unsigned long long)k);
+    fclose(f);
+    printf("[GLPROG] first-needed list written: %zu programs\n", keys.size()); fflush(stdout);
 }
 
 uint64_t program_cache_key(const ProgSources& s) {
@@ -555,9 +574,12 @@ void compile_worker_main(int index) {
         // Core 1 at 0x2E, below the render thread (0x2C) and the XMA/USB-link threads (0x2D): it runs in
         // the render thread's GPU waits. It lived on core 0 at 0x3B until 2026-12-22, where the guest left
         // it no slot during gameplay (every program it held was taken over by the render thread at once).
-        pin_to_core(1, "shader-compile worker 1");
-        const Result rc = svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2E);
-        printf("[NX] shader-compile worker 1 on core 1, priority 0x2E (rc 0x%X)\n", rc);
+        // LSWTCS_GLWORKER1=0: the old place (core 0 at 0x3B), to compare title speed.
+        const char* w1 = getenv("LSWTCS_GLWORKER1");
+        const bool old_place = w1 && w1[0] == '0';
+        pin_to_core(old_place ? 0 : 1, "shader-compile worker 1");
+        const Result rc = svcSetThreadPriority(CUR_THREAD_HANDLE, old_place ? 0x3B : 0x2E);
+        printf("[NX] shader-compile worker 1 on core %d, priority 0x%X (rc 0x%X)\n", old_place ? 0 : 1, old_place ? 0x3B : 0x2E, rc);
     } else {
         // Core 2 at 0x2D: below Mesa's glthread worker (0x2C) and the audio output thread (0x2B) there.
         pin_to_core(2, "shader-compile worker");
@@ -571,14 +593,23 @@ void compile_worker_main(int index) {
     }
     for (;;) {
         std::pair<uint64_t, ProgSources> job;
+        bool background = false;   // nobody asked for it yet and it is not on the first-needed list
         {
             std::unique_lock<std::mutex> lk(g_prog_mtx);
-            g_prog_cv.wait(lk, [] { return !g_prog_queue.empty(); });
+            g_prog_cv.wait(lk, [] { return !g_prog_queue.empty() || !g_first_write.empty(); });
+            if (!g_first_write.empty()) {
+                const std::vector<uint64_t> keys = std::move(g_first_write);
+                g_first_write.clear();
+                lk.unlock();
+                prog_first_write(keys);
+                continue;
+            }
             job = std::move(g_prog_queue.front());
             g_prog_queue.pop_front();
             auto it = g_prog_entries.find(job.first);
             if (it != g_prog_entries.end() && it->second.state != kProgQueued) continue;   // duplicate
             ProgEntry& e = g_prog_entries[job.first];
+            background = !e.requested && !job.second.first;
             e.builder = int8_t(index);
             e.t_start = gp_now();
             g_prog_inflight[job.first] = job.second;   // the render thread may take it over (wait_frame_programs)
@@ -603,10 +634,19 @@ void compile_worker_main(int index) {
         // Compile and link are CPU-only; the program reaches the render context through the shared
         // namespace once published under g_prog_mtx below.
         const uint64_t dt = gp_now() - t0;
-        std::lock_guard<std::mutex> lk(g_prog_mtx);
+        std::unique_lock<std::mutex> lk(g_prog_mtx);
         if (!program_publish(job.first, prog, dt)) continue;   // the render thread built it meanwhile
         if (from_binary) { ++g_prog_from_binary; --g_prog_compiled; g_prog_compile_ns -= dt; }
         if (written) ++g_prog_cache_written;
+        // LSWTCS_GLBGPAUSE=<percent of the build time> (default 0): rest after a background build. The title runs at 10-20 fps
+        // while the boot queue drains and at 60 the moment it is empty, with the render thread idle (2026-12-26): A/B knob
+        // for how much of that the builds cause. A program the game asks for ends the rest at once.
+        static const uint64_t rest = [] { const char* e = getenv("LSWTCS_GLBGPAUSE"); return e ? uint64_t(strtoul(e, nullptr, 0)) : 0ull; }();
+        if (rest && background)
+            g_prog_cv.wait_for(lk, std::chrono::nanoseconds(dt * rest / 100), [] {
+                if (g_prog_queue.empty()) return false;
+                auto it = g_prog_entries.find(g_prog_queue.front().first);
+                return it != g_prog_entries.end() && it->second.requested; });
     }
 }
 
@@ -624,8 +664,48 @@ uint64_t prog_wait_budget_ns() {
     static const uint64_t ns = [] { const char* e = getenv("LSWTCS_GLWAITMS"); return e ? uint64_t(strtoul(e, nullptr, 0)) * 1000000ull : 0ull; }();
     return ns;
 }
+// New scene (LSWTCS_GLSCENEHOLD=<ms>, default 4000, 0 = off): most of a frame missing right after a load is not the one-off the
+// budget above is for. Such a frame is held (picture and audio) until its programs are built, the render thread building
+// too, and so are incomplete frames in the 5 s after it. Taken as a new scene: 8+ programs and a quarter of the draws
+// waiting, and either the boot queue is still draining or the guest posted nothing for 400 ms while the render thread was
+// idle (a load) in the last 5 s. A cutscene cut has no such gap and keeps the short budget.
+std::atomic<uint64_t> g_load_gap_t{0};   // when the last such gap ended
+void note_post_gap() {   // under g_mtx, at every guest swap: only a gap the render thread did not cause counts
+    static uint64_t last = 0;
+    const uint64_t now = gp_now(), beat = g_rt_beat.load(std::memory_order_relaxed);
+    if (last && now - last >= 400000000ull && g_rt_state.load(std::memory_order_relaxed) == RT_IDLE && now > beat && now - beat >= 300000000ull)
+        g_load_gap_t.store(now, std::memory_order_relaxed);
+    last = now;
+}
+uint64_t g_scene_hold_until = 0;         // render thread
+uint64_t scene_hold_ns() {
+    static const uint64_t ns = [] { const char* e = getenv("LSWTCS_GLSCENEHOLD"); return uint64_t(e ? strtoul(e, nullptr, 0) : 4000ul) * 1000000ull; }();
+    return ns;
+}
+bool scene_hold_due(uint32_t waiting, uint32_t draws) {
+    if (!scene_hold_ns() || !prog_wait_budget_ns()) return false;
+    const uint64_t now = gp_now(), gap = g_load_gap_t.load(std::memory_order_relaxed);
+    if (now < g_scene_hold_until) return true;
+    std::vector<uint64_t> u(g_frame_wait);
+    std::sort(u.begin(), u.end());
+    u.erase(std::unique(u.begin(), u.end()), u.end());
+    if (u.size() < 8 || waiting * 4 < draws) return false;
+    size_t queued;
+    { std::lock_guard<std::mutex> lk(g_prog_mtx); queued = g_prog_queue.size(); }
+    const bool boot = queued > u.size() + 8, load = gap && now - gap < 5000000000ull;
+    static int shown = 0;
+    if (shown++ < 40) {
+        printf("[GLWAIT] replay %llu: new scene, %zu programs and %u of %u draws waiting, %zu queued, last load gap %lld ms ago: %s\n",
+               (unsigned long long)g_replays, u.size(), waiting, draws, queued, gap ? (long long)((now - gap) / 1000000) : -1ll,
+               boot || load ? "frame held" : "not a load, short wait");
+        fflush(stdout);
+    }
+    if (!boot && !load) return false;
+    g_scene_hold_until = now + 5000000000ull;
+    return true;
+}
 uint64_t g_frames_partial = 0;   // replays sent out with draws skipped because their program was still building
-void wait_frame_programs() {
+void wait_frame_programs(bool scene = false) {
     auto pending = [] {
         for (uint64_t k : g_frame_wait) {
             auto it = g_prog_entries.find(k);
@@ -651,7 +731,7 @@ void wait_frame_programs() {
     };
     std::unique_lock<std::mutex> lk(g_prog_mtx);
     if (!pending()) return;
-    const uint64_t budget = prog_wait_budget_ns();
+    const uint64_t budget = scene ? 0 : prog_wait_budget_ns();
     if (!budget) host_audio_hold(true);   // the game's audio waits with the picture (audio_switch.cpp)
     const uint64_t t_wait0 = gp_now();
     uint64_t t_report = t_wait0;
@@ -666,6 +746,7 @@ void wait_frame_programs() {
             g_prog_done_cv.wait_for(lk, std::chrono::nanoseconds(left < 100000000ull ? left : 100000000ull));
             continue;
         }
+        if (scene && gp_now() - t_wait0 >= scene_hold_ns()) { out_of_time = true; break; }
         // 1. A program this frame needs that nobody has taken yet: build it here.
         bool built = false;
         for (auto q = g_prog_queue.begin(); q != g_prog_queue.end(); ++q) {
@@ -719,6 +800,10 @@ void wait_frame_programs() {
             fflush(stdout);
         }
     }
+    if (scene) {
+        printf("[GLWAIT] replay %llu: new-scene frame held %llu ms\n", (unsigned long long)g_replays, (unsigned long long)((gp_now() - t_wait0) / 1000000));
+        fflush(stdout);
+    }
     if (takeovers) {
         printf("[GLWAIT] replay %llu: frame held %llu ms, %u program(s) taken over from the workers\n", (unsigned long long)g_replays,
                (unsigned long long)((gp_now() - t_wait0) / 1000000), takeovers);
@@ -739,7 +824,7 @@ void wait_frame_programs() {
         }
         if (g_frames_partial <= 20 || (g_frames_partial % 60) == 0) {
             printf("[GLWAIT] replay %llu: %llu ms budget spent, %u program(s) still building (%zu queued): their draws skipped this frame (%llu partial frames so far)\n",
-                   (unsigned long long)g_replays, (unsigned long long)(budget / 1000000), still, g_prog_queue.size(), (unsigned long long)g_frames_partial);
+                   (unsigned long long)g_replays, (unsigned long long)((scene ? scene_hold_ns() : budget) / 1000000), still, g_prog_queue.size(), (unsigned long long)g_frames_partial);
             fflush(stdout);
         }
     }
@@ -761,30 +846,53 @@ void program_cache_init() {
     g_driver_hash = XXH3_64bits(drv.data(), drv.size());
     if (g_binary_cache_on) mkdir("glcache", 0777);
     if (prog_list_on()) mkdir(LSW_PROGLIST_DIR, 0777);
-    uint32_t queued = 0;
+    uint32_t queued = 0, first = 0;
+    if (g_num_workers > 0 && prog_list_on() && prog_first_on())
+        if (FILE* f = fopen(LSW_PROGFIRST_FILE, "r")) {
+            char line[32];
+            while (g_first_old.size() < kFirstMax && fgets(line, sizeof line, f))
+                if (const uint64_t k = strtoull(line, nullptr, 16)) g_first_old.push_back(k);
+            fclose(f);
+            for (uint64_t k : g_first_old) {
+                char path[64];
+                snprintf(path, sizeof path, LSW_PROGLIST_DIR "/%016llX.glsl3", (unsigned long long)k);
+                ProgSources s;
+                if (!program_list_read(path, s)) continue;
+                s.first = true;
+                const uint64_t ckey = program_cache_key(s);
+                std::lock_guard<std::mutex> lk(g_prog_mtx);
+                if (g_prog_entries.count(ckey)) continue;
+                g_prog_entries[ckey] = ProgEntry{};
+                g_prog_queue.emplace_back(ckey, std::move(s));
+                ++first;
+            }
+        }
+    for (int i = 0; i < g_num_workers; ++i) std::thread(compile_worker_main, i).detach();   // they start on the first-needed ones
+    g_prog_cv.notify_all();
     if (g_num_workers > 0 && prog_list_on())
         if (DIR* d = opendir(LSW_PROGLIST_DIR)) {
             while (dirent* de = readdir(d)) {
                 const char* n = de->d_name;
                 if (strlen(n) != 22 || strcmp(n + 16, ".glsl3") != 0) continue;
+                { std::lock_guard<std::mutex> lk(g_prog_mtx); if (g_prog_entries.count(strtoull(n, nullptr, 16))) continue; }   // queued above
                 char path[64];
                 snprintf(path, sizeof path, LSW_PROGLIST_DIR "/%s", n);
                 ProgSources s;
-                if (!program_list_read(path, s)) { remove(path); continue; }
+                if (!program_list_read(path, s)) continue;   // unreadable: left alone (nothing is deleted on the SD card)
                 const uint64_t ckey = program_cache_key(s);   // driver changed -> different key: still compiled
                 std::lock_guard<std::mutex> lk(g_prog_mtx);
                 if (g_prog_entries.count(ckey)) continue;
                 g_prog_entries[ckey] = ProgEntry{};
                 g_prog_queue.emplace_back(ckey, std::move(s));
+                g_prog_cv.notify_one();
                 ++queued;
             }
             closedir(d);
         }
+    queued += first;
     g_prog_boot_queued = queued;
-    for (int i = 0; i < g_num_workers; ++i) std::thread(compile_worker_main, i).detach();
-    g_prog_cv.notify_all();
-    printf("[GLPROG] %d compile workers; %u saved programs queued for background compile; binary cache %s (%d formats)\n",
-           g_num_workers, queued, g_binary_cache_on ? "ON" : "off", formats);
+    printf("[GLPROG] %d compile workers; %u saved programs queued for background compile, %u of them first; binary cache %s (%d formats)\n",
+           g_num_workers, queued, first, g_binary_cache_on ? "ON" : "off", formats);
     fflush(stdout);
 }
 
@@ -849,6 +957,7 @@ GLuint program(const LswGlShader* vs, const LswGlShader* ps, const LswGlShader* 
         ProgSources s{vs->glsl, ps ? ps->glsl : std::string(), gs ? gs->glsl : std::string()};
         ckey = program_cache_key(s);
         g_prog_ckeys.emplace(key, ckey);
+        if (!g_first_handed && g_first_seen.size() < kFirstMax) g_first_seen.push_back(ckey);
         if (g_num_workers == 0) {   // synchronous: build right here (old behaviour)
             const uint64_t t0 = gp_now();
             const GLuint prog = program_build(ckey, s);
@@ -2239,8 +2348,10 @@ PresentSrc replay() {
     // frame's shared-memory uploads still happen (residency tracking counts on them).
     if (gpurt && g_num_workers > 0) {
         const uint32_t pending0 = g_prog_pending_draws;
+        uint32_t frame_draws = 0;
         for (const LswGpuDrawRec& r : f.draws) {
             if (r.kind != 0) continue;
+            ++frame_draws;
             const auto* vs = static_cast<const LswGlShader*>(r.vs_dxbc);
             const auto* gs = static_cast<const LswGlShader*>(r.gs_dxbc);
             if (!vs || (r.gs_type && !gs)) continue;
@@ -2250,9 +2361,18 @@ PresentSrc replay() {
         if (g_prog_pending_draws != pending0 && prog_wait_mode()) {
             RpScope rp(RP_PROGRAM);
             const uint64_t th = gp_now();
-            wait_frame_programs();
+            wait_frame_programs(scene_hold_due(g_prog_pending_draws - pending0, frame_draws));
             g_frame_hold_ns += gp_now() - th;
             g_prog_pending_draws = pending0;   // the draw loop below finds them settled
+        }
+        // ~2 min in (or at 200 programs): title and hub are known; this session's order first, then what the old list had.
+        if (!g_first_handed && prog_first_on() && prog_list_on() && (g_first_seen.size() >= 200 || (g_replays >= 7200 && g_first_seen.size() >= 20))) {
+            g_first_handed = true;
+            std::vector<uint64_t> keys;
+            for (const std::vector<uint64_t>* v : {&g_first_seen, &g_first_old})
+                for (uint64_t k : *v) if (keys.size() < kFirstMax && std::find(keys.begin(), keys.end(), k) == keys.end()) keys.push_back(k);
+            { std::lock_guard<std::mutex> lk(g_prog_mtx); g_first_write = std::move(keys); }
+            g_prog_cv.notify_one();
         }
         if (const uint32_t waiting = g_prog_pending_draws - pending0) {
             for (const LswGpuDrawRec& r : f.draws)
@@ -3655,6 +3775,7 @@ void gpu_d3d12_present(uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t) {
     {
         std::lock_guard<std::mutex> lk(g_mtx);
         ++g_frames_posted;
+        note_post_gap();
     }
     g_cv.notify_all();
     g_gpuprof[GP_RTWAIT] += gp_now() - t0;
@@ -3671,6 +3792,7 @@ extern "C" int lsw_present_post_async(void) {
         std::unique_lock<std::mutex> lk(g_mtx);
         g_cv.wait(lk, [] { return g_frames_posted - g_frames_done < frameq(); });
         ++g_frames_posted;
+        note_post_gap();
     }
     g_cv.notify_all();
     return 1;
