@@ -375,7 +375,7 @@ Build: `switch/builds_keep/lswtcs_depthfix.*`. Capture: `switch/hwlogs/capture_2
 - Fix: `xe_depthcontrol()` in kernel_stubs.cpp clears the write bit when the test is off, at record time, so both renderers
   get it. `LSWTCS_ZWRITENOTEST=1` = old behaviour (A/B).
 - In all saved captures this state appears only on sky / backdrop draws; depth clears have the test on.
-- NOT yet seen fixed in that cutscene on the console.
+- CONFIRMED on the console by the user, 2026-12-26: the cutscene is fixed.
 
 **`[RPM] ASSERT: Thread cache not empty at global refill`, ~15 s after the capture.**
 - Cause: `MAX_THREAD_SPAN_LARGE_CACHE 32` (memfix2, 46713b0) makes the thread-cache limit `32 - span_count / 2` = 1 for blocks
