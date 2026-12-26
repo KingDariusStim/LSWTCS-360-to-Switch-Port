@@ -4870,7 +4870,12 @@ static const char* tile_ff_build(TileIbRec& r, uint32_t from) {   // null, or wh
         if (!run[o.mask]) continue;
         switch (o.kind) {
             case 0:
-                if (!memchr(need + o.reg, 1, o.n)) continue;
+                {   // any register of the range still needed? (mostly 4-40 registers: no call)
+                    const uint8_t* q = need + o.reg; uint32_t left = o.n; uint64_t any = 0, w;
+                    for (; left >= 8; left -= 8, q += 8) { memcpy(&w, q, 8); any |= w; }
+                    for (; left; --left) any |= *q++;
+                    if (!any) continue;
+                }
                 memset(need + o.reg, 0, o.n);
                 break;
             case 2: {   // a copied draw: the state registers but those tile_state does not read
@@ -5814,6 +5819,7 @@ static void pm4_extract_ib(uint32_t phys_addr, uint32_t dword_count, int depth) 
         if (ff) {
             if (ff_i >= ff_rep->ff_list.size()) break;
             pos = ff_rep->ff_list[ff_i++];
+            if (ib_host && ff_i + 8 < ff_rep->ff_list.size()) __builtin_prefetch(ib_host + ff_rep->ff_list[ff_i + 8]);
         } else if (ff_rep && !ff_check && pos == g_ff_start_pos && !g_tskip_broken && g_tskip_pos == g_tskip_from) {
             ff = true; ff_i = g_ff_start; ++g_ff_used;
             g_ff_ops_all += ff_rep->ops.size(); g_ff_ops_kept += ff_rep->ff_list.size();
@@ -5821,6 +5827,7 @@ static void pm4_extract_ib(uint32_t phys_addr, uint32_t dword_count, int depth) 
         }
         if (ff_check) ffv_step(pos);
 #endif
+        if (ib_host && !ff) { __builtin_prefetch(ib_host + pos + 96); __builtin_prefetch(ib_host + pos + 112); }   // the header load was the walk's hottest line (cache misses)
         uint32_t hdr  = ib_rd(pos);
         uint32_t type = hdr >> 30;
 #ifdef __SWITCH__

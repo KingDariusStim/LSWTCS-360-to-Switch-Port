@@ -2109,29 +2109,45 @@ void plan_dead_work(const LswGpuFrame& f, std::vector<uint8_t>& dead) {
     for (size_t i = 0; i < n; ++i)
         if (f.draws[i].kind == 1 && f.draws[i].rs_dest) g_dest_last_resolve[f.draws[i].rs_dest] = g_replays;
     if (!any) return;
-    std::unordered_set<uint64_t> depth_read;   // depth targets tested against or resolved this frame
-    for (const LswGpuDrawRec& r : f.draws) {
-        if (r.kind == 1) { if (r.rs_src >= 4) depth_read.insert(rt_key(true, r.surf_info, r.depth_info)); continue; }
-        if (r.depthcontrol & 3) depth_read.insert(rt_key(true, r.surf_info, r.depth_info));   // stencil or depth test
-    }
+    // One pass over the records (2-3 MB in a heavy level), then only this compact copy of what the search needs.
+    struct Lite { uint64_t ck; uint32_t t; uint32_t kind; };
+    static std::vector<Lite> lite; lite.resize(n);
+    std::vector<uint64_t> depth_read;          // depth targets tested against or resolved this frame (a handful)
+    uint64_t last = 0; bool have = false;
+    auto reads_depth = [&](uint64_t k) {
+        if (have && k == last) return;
+        last = k; have = true;
+        if (std::find(depth_read.begin(), depth_read.end(), k) == depth_read.end()) depth_read.push_back(k);
+    };
     for (size_t i = 0; i < n; ++i) {
         const LswGpuDrawRec& r = f.draws[i];
-        if (r.kind != 0 || draw_color_targets(r) != 1u) continue;
-        if (((r.depthcontrol >> 1) & 3) && depth_read.count(rt_key(true, r.surf_info, r.depth_info))) continue;
-        const uint64_t x = rt_key(false, r.surf_info, r.color_info);
+        lite[i] = {rt_key(false, r.surf_info, r.color_info), r.kind ? 0u : draw_color_targets(r), r.kind};
+        if (r.kind == 1) { if (r.rs_src >= 4) reads_depth(rt_key(true, r.surf_info, r.depth_info)); }
+        else if (r.depthcontrol & 3) reads_depth(rt_key(true, r.surf_info, r.depth_info));   // stencil or depth test
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (lite[i].kind != 0 || lite[i].t != 1u) continue;
+        const uint64_t x = lite[i].ck;
+        if (i + 1 < n && lite[i + 1].kind == 0 && (lite[i + 1].t & 1u) && lite[i + 1].ck == x) continue;   // the next draw writes the target
+        const LswGpuDrawRec& r = f.draws[i];
+        if (((r.depthcontrol >> 1) & 3) &&
+            std::find(depth_read.begin(), depth_read.end(), rt_key(true, r.surf_info, r.depth_info)) != depth_read.end()) continue;
         for (size_t j = i + 1; j < n; ++j) {
-            const LswGpuDrawRec& q = f.draws[j];
-            if (q.kind == 1) {
-                if (q.rs_src < 4 && rt_key(false, q.surf_info, q.color_info) == x) {
+            if (lite[j].kind == 1) {
+                const LswGpuDrawRec& q = f.draws[j];
+                if (q.rs_src < 4 && lite[j].ck == x) {
                     if (dead[j] == 2 && q.rs_clear_color) dead[i] = 1;
                     break;
                 }
                 continue;
             }
-            const uint32_t t = draw_color_targets(q);
-            bool touches = false;
-            for (uint32_t k = 0; k < 4 && !touches; ++k)
-                if (t & (1u << k)) touches = rt_key(false, q.surf_info, k == 0 ? q.color_info : q.color_info_mrt[k]) == x;
+            const uint32_t t = lite[j].t;
+            bool touches = (t & 1u) && lite[j].ck == x;
+            if (t & ~1u) {
+                const LswGpuDrawRec& q = f.draws[j];
+                for (uint32_t k = 1; k < 4 && !touches; ++k)
+                    if (t & (1u << k)) touches = rt_key(false, q.surf_info, q.color_info_mrt[k]) == x;
+            }
             if (touches) break;
         }
     }
