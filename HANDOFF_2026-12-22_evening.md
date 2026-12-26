@@ -467,3 +467,9 @@ Profile through the log, no `get`: `LSWTCS_SAMPLEPROF=1 LSWTCS_SAMPLEPROF_LOG=1`
   Emulator pictures of instanced groups from before this are not evidence.
 - DIAG added: `[GLINSTC]` (constants per instance in a capture), `LSWTCS_GLNOCOPY` (live, bits 1 depth / 2 wide colour / 4 small colour: leave out
   resolve copies to price zero-copy), resolve items labelled in the GPU profile. Not yet run on the console.
+- Chairs: the user confirmed they were seen in the emulator, so closed.
+- **Price of the resolve copies, console, Ep 6 L3 (12-26 13:55, stock clocks, `lswtcs_instflush` CRC 5F632881, two 9 s rounds per setting with
+  normal rounds between)**: GPU work 20.3 ms normal; all copies left out 17.2 (-3.1); depth 19.3 (-1.0); wide colour 18.8 (-1.5); small colour
+  19.8-19.9 (-0.4). But the FRAME only goes from ~23.2 to ~22.2 ms (43 -> 45 fps): the GPU's idle gap grows from 2.8 to 4.9 ms, so something
+  before the GPU is close behind. Likely the CP thread (walk 12.6 + record 7.8 = 20.4 ms; 4,218 of 6,484 draws are tile copies), not proven.
+  Zero-copy resolves alone are therefore worth ~2 fps at most here; they pay fully only once the CPU side is shorter. 0 damaged, no crash.
