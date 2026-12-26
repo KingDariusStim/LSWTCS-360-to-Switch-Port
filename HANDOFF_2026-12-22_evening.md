@@ -387,3 +387,16 @@ Build: `switch/builds_keep/lswtcs_depthfix.*`. Capture: `switch/hwlogs/capture_2
 - memfix3's span pointer 0x1 (2e) has the same signature, but it was requested at 32 spans: link not proven.
 - The assert text now also prints heap, count, owner and thread.
 - The runaway frame of 2k is a different problem and still open.
+
+## 2n. Heavy level (episode 6 level 3): 48 ms a frame, two fixes (2026-12-26)
+
+- Before: 21 fps, replay 47 ms. 2,118 of ~2,570 scene draws are foliage, one draw per plant; only the world matrix (VS c16-c19)
+  differs between neighbours.
+- **Instancing** (`LSWTCS_GLINST`, default on, 853410e): exact neighbours become one instanced draw; their VS constant blocks are
+  already back to back in the arena. Console, same spot: ~1,930 draws in ~38 calls, replay 29 ms, 24 fps, plants look right (user).
+  GPU 21.6 ms a frame with a 20 ms idle gap ([GLSPAN]): the limit moved to the CP thread / game side.
+- **Tile skipping never ran there**: ~6,800 draws recorded for ~2,300. The walk (pass 1) tested `first_draw_seen`, which pass 2 set;
+  in a heavy frame pass 2 is behind, so it silently gave up. The old test also needed every differing register written before the
+  first draw. Now the walk tracks, per register, the draw at which the IB first writes it, copies from the draw where all differing
+  registers are rewritten, and checks each packet against tile 0's. Eden hub: 436 of 442 repeats copied, 0 mismatches, picture ok.
+  `[CPSTAT]` every 300 swaps: walk / record ms, copies, rejects. NOT yet measured on the console.
