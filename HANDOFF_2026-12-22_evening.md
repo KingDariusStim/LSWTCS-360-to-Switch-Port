@@ -431,3 +431,15 @@ Profile through the log, no `get`: `LSWTCS_SAMPLEPROF=1 LSWTCS_SAMPLEPROF_LOG=1`
   the emulator's save with episodes 3-6 opened: 12-byte level records from offset 30764, last word = sum of the big-endian words
   + 0x5C0999. Code of 2f5bc2d there: cutscene, gameplay, walking and pause menu look right; `TILEFF=2` 4.16 M checks, 0 failed.
   Good for pictures and crashes, not for speed.
+
+### 2n addendum: the 02:40 exit was a crash in our process (read over MTP, 2026-12-26 11:10)
+- No new atmosphere report: the three newest-numbered 0176... files are old. `lswtcs/crash.log` is the right one: it equals the tail of
+  that run's stdout.log. Copies: switch/hwlogs/crash_20261226 (local only). Build cpfast2, profiler env.
+- Render thread, first heavy frame: replay (gl_backend.cpp:2731) -> glDrawElementsInstanced -> nvc0_vertprog_validate ->
+  nvc0_program_upload -> nouveau_heap_alloc. Walking the driver's list of shader-code space, a node's `next` was 0x0002F8F4FFFFFFFF
+  (not a pointer), read fault at next + 0x20. So the list memory was damaged earlier; the crash site is not the culprit.
+- Writer UNKNOWN. That list has no lock, but by reading the code only the render thread uploads / frees code. The value matches neither
+  a profiler key (thread id << 48 | pc) nor any record found in last night's CP changes. The compaction line just before the crash
+  (5856 events) also appears in runs that survived. The profiler is not on the crashing stack; its part is unproven either way.
+- Next: a build that checks this list at each upload and logs the damaged node (all 40 bytes) and its neighbours, then repeat the route.
+- env.txt on the SD is back to the normal play env. mtp.ps1: set LSW_MTP_SERIAL when two consoles are connected.

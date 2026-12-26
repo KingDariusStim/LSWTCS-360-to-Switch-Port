@@ -12,6 +12,11 @@ $ErrorActionPreference = 'Stop'
 $sh = New-Object -ComObject Shell.Application
 $devs = @($sh.NameSpace(17).Items() | Where-Object { $_.Name -eq 'Nintendo Switch' })
 if (-not $devs.Count) { throw 'Nintendo Switch not connected over USB (start the MTP responder, e.g. DBI)' }
+# LSW_MTP_SERIAL=<usb serial>: only that console, whatever else is connected (the safe way with two of them).
+if ($env:LSW_MTP_SERIAL) {
+    $devs = @($devs | Where-Object { $_.Path -like "*#$($env:LSW_MTP_SERIAL)#*" })
+    if ($devs.Count -ne 1) { throw "console $($env:LSW_MTP_SERIAL) not found over MTP" }
+}
 # Two consoles connected: LSW_MTP_DEV=0 / 1 picks one (order as Explorer lists them).
 if ($devs.Count -gt 1 -and $env:LSW_MTP_DEV -eq $null) { throw "$($devs.Count) consoles connected: set LSW_MTP_DEV=0..$($devs.Count - 1)" }
 $dev = $devs[[int]$env:LSW_MTP_DEV]
