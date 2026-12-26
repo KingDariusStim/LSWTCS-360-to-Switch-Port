@@ -421,3 +421,13 @@ Profile through the log, no `get`: `LSWTCS_SAMPLEPROF=1 LSWTCS_SAMPLEPROF_LOG=1`
   walk time by itself: parsing was not the cost. `=2` walks in full and checks the list: 2.0 M checks in this level, 0 failed.
 - **GPU is now the limit**: 20.3 ms busy + ~2 ms gap. `[GLGPU]`: scene draws 9.8, full-screen passes 5.7, 35 resolves 4.9 ms (two
   shadow maps and the scene's colour / depth bands are most of it). Clear quads ~1.1 ms: glClear would save at most ~0.5 ms.
+- **OPEN: the console left the game at 02:40 on 12-26** (link gone, no log line, console back on plain USB PID 2000), on the first
+  frame of the heavy scene, ~5 s after the sampling profiler was released (`SAMPLEPROF_HOLD=0`). Same build had run > 40 min in
+  the level without the profiler; two earlier profiled runs (other builds) passed the same frame. Cause unknown. Suspect, unproven:
+  the profiler pausing a thread that is inside a write-watch fault. Read `atmosphere/crash_reports` over MTP first. The SD env.txt
+  is still the profiler one (`env_prof`): put `env_on` back.
+- **The heavy level in the emulator**: `switch/tools/eden_route.py <nro> <env> <out> LSWTCS_SAVEDIR=saves_ep6test/ --macro
+  switch/tools/macros/title_to_ep6l3_eden.macro` (inputs from the file `pad_now`, `LSWTCS_PADFILE=1`). `saves_ep6test` is a copy of
+  the emulator's save with episodes 3-6 opened: 12-byte level records from offset 30764, last word = sum of the big-endian words
+  + 0x5C0999. Code of 2f5bc2d there: cutscene, gameplay, walking and pause menu look right; `TILEFF=2` 4.16 M checks, 0 failed.
+  Good for pictures and crashes, not for speed.

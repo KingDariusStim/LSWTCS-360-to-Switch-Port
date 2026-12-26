@@ -1,3 +1,4 @@
+#include <vector>
 // Win32 subset on libnx/newlib: see switch/include/win32/windows.h for the contract.
 #include <switch.h>
 #include "windows.h"
@@ -507,6 +508,31 @@ struct PadInject {
     std::atomic<int32_t> lx{0}, ly{0}, rx{0}, ry{0};
     std::atomic<bool> sticks{false};
 } g_inject;
+// LSWTCS_PADFILE=1 (emulator runs, no USB link there): the file pad_now holds "<buttonsHex> <lx> <ly> <rx> <ry> <ms>" lines,
+// played back to back through g_inject; looked for every 100 ms, deleted once read. switch/tools/eden_route.sh writes it.
+void pad_file_step(u64 now_ns) {
+    struct Step { uint64_t b; int v[4]; uint64_t ms; };
+    static std::vector<Step> q; static size_t pos = 0; static u64 next_look = 0, step_end = 0;
+    if (pos >= q.size()) {
+        if (now_ns < next_look) return;
+        next_look = now_ns + 100000000ull;
+        FILE* f = fopen("pad_now", "rb");
+        if (!f) return;
+        q.clear(); pos = 0; step_end = now_ns;
+        Step s; unsigned long long b, ms;
+        while (fscanf(f, "%llx %d %d %d %d %llu", &b, &s.v[0], &s.v[1], &s.v[2], &s.v[3], &ms) == 6) { s.b = b; s.ms = ms; q.push_back(s); }
+        fclose(f); remove("pad_now");
+        printf("[PADFILE] %zu steps\n", q.size()); fflush(stdout);
+    } else if (now_ns < step_end) return;
+    while (pos < q.size() && now_ns >= step_end) {   // absolute deadlines: a late poll does not stretch the route
+        const Step& s = q[pos++]; step_end += s.ms * 1000000ull;
+        g_inject.buttons.store(s.b, std::memory_order_relaxed);
+        g_inject.lx.store(s.v[0], std::memory_order_relaxed); g_inject.ly.store(s.v[1], std::memory_order_relaxed);
+        g_inject.rx.store(s.v[2], std::memory_order_relaxed); g_inject.ry.store(s.v[3], std::memory_order_relaxed);
+        g_inject.sticks.store(true, std::memory_order_relaxed);
+        g_inject.until_ns.store(step_end, std::memory_order_release);
+    }
+}
 DWORD WINAPI nx_xinput_get_state(DWORD slot, void* out) {
     if (slot != 0) return 1167;   // ERROR_DEVICE_NOT_CONNECTED
     std::call_once(g_pad_once, [] {
@@ -516,6 +542,8 @@ DWORD WINAPI nx_xinput_get_state(DWORD slot, void* out) {
     padUpdate(&g_pad);
     struct { DWORD packet; WORD buttons; BYTE lt, rt; SHORT lx, ly, rx, ry; } st{};
     u64 b = padGetButtons(&g_pad);
+    static const bool padfile = [] { const char* e = getenv("LSWTCS_PADFILE"); return e && e[0] == '1'; }();
+    if (padfile) pad_file_step(armTicksToNs(armGetSystemTick()));
     const bool inj = armTicksToNs(armGetSystemTick()) < g_inject.until_ns.load(std::memory_order_relaxed);
     // [PAD] log (LSWTCS_PADLOG=1; from LSW3PortMod): the REAL pad's state whenever it changes (HidNpadButton bits, sticks
     // rounded to 1/8 of the range) with the time, for `usblink.py padmacro` (a macro with the player's timing).
