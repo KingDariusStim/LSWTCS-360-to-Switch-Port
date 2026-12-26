@@ -1846,6 +1846,74 @@ uint64_t draw_content_key(const LswGpuFrame& f, const LswGpuDrawRec& r) {
     return k;
 }
 
+// ---- instancing (LSWTCS_GLINST, default on) -----------------------------------------------------
+// The game draws foliage one plant at a time: same mesh, textures and state, only the world matrix (VS constants c16-c19)
+// changes. Episode 6 level 3: 2,118 of ~2,570 scene draws, 48 ms a frame (2026-12-26). A run of such neighbours becomes one
+// instanced draw. The recorder puts their VS constant blocks back to back in the arena, so the run binds one range over all
+// of them and the vertex shader adds gl_InstanceID * block size to its constant index. Instances rasterise in order, so
+// blending is unchanged. Only exact neighbours merge; nothing is sorted.
+bool inst_on() {
+    static const bool on = [] { const char* e = getenv("LSWTCS_GLINST"); return !(e && e[0] == '0'); }();
+    return on;
+}
+constexpr uint32_t kInstMin = 3, kInstUboMax = 65536;
+uint64_t g_inst_calls, g_inst_draws, g_inst_wait;   // instanced calls, draws they replaced, runs whose program was not ready
+// The vertex shader with per-instance constants, or null (relative addressing, or a block larger than the stride).
+const LswGlShader* inst_vs(const LswGlShader* vs, uint32_t stride) {
+    static std::unordered_map<const LswGlShader*, std::pair<uint32_t, LswGlShader*>> made;
+    auto it = made.find(vs);
+    if (it != made.end()) return it->second.first == stride ? it->second.second : nullptr;
+    LswGlShader* out = nullptr;
+    static const char kDecl[] = "vec4 float_constants[", kUse[] = "xe_uniform_float_constants.float_constants[";
+    const size_t d = vs->glsl.find(kDecl), m = vs->glsl.find("void main()");
+    const uint32_t n = d == std::string::npos ? 0 : uint32_t(atoi(vs->glsl.c_str() + d + sizeof kDecl - 1));
+    if (n && n < 256 && n * 16 <= stride && m != std::string::npos && vs->glsl.find("gl_InstanceID") == std::string::npos) {
+        std::string g;
+        g.reserve(vs->glsl.size() + 8192);
+        char b[96];
+        g.append(vs->glsl, 0, d + sizeof kDecl - 1);
+        g += std::to_string(kInstUboMax / stride * (stride / 16));
+        size_t at = vs->glsl.find(']', d);
+        snprintf(b, sizeof b, "(gl_InstanceID * %u) + ", stride / 16);
+        for (;;) {
+            const size_t u = vs->glsl.find(kUse, at);
+            if (u == std::string::npos) { g.append(vs->glsl, at, std::string::npos); break; }
+            g.append(vs->glsl, at, u + sizeof kUse - 1 - at);
+            g += b;
+            at = u + sizeof kUse - 1;
+        }
+        out = new LswGlShader(*vs);
+        out->glsl = std::move(g);
+        out->key = vs->key ^ 0x1257A9CE00000000ull;
+    }
+    made.emplace(vs, std::make_pair(stride, out));
+    return out;
+}
+// Its program, or 0 while it compiles: the run is then drawn one by one, so the frame must not wait for it.
+GLuint inst_program(const LswGlShader* vs, const LswGlShader* ps, uint32_t stride) {
+    const LswGlShader* iv = inst_vs(vs, stride);
+    if (!iv) return 0;
+    const auto pending = g_prog_pending_draws;
+    const size_t waits = g_frame_wait.size();
+    const GLuint p = program(iv, ps, nullptr);
+    g_prog_pending_draws = pending;
+    if (g_frame_wait.size() > waits) g_frame_wait.resize(waits);
+    return p;
+}
+// Same draw apart from the VS constants?
+bool inst_same(const LswGpuDrawRec& a, const LswGpuDrawRec& b) {
+    return b.kind == 0 && a.ib_off == b.ib_off && a.ib_count == b.ib_count && a.cb_fetch_off == b.cb_fetch_off &&
+           a.vs_dxbc == b.vs_dxbc && a.ps_dxbc == b.ps_dxbc && !b.gs_type && !b.tile_repeat && a.cb_vsf_size == b.cb_vsf_size &&
+           a.cb_sys_off == b.cb_sys_off && a.cb_psf_off == b.cb_psf_off && a.cb_bool_off == b.cb_bool_off &&
+           a.ib_32bit == b.ib_32bit && a.ib_shm == b.ib_shm && a.vertex_count == b.vertex_count && a.topology == b.topology &&
+           a.blendcontrol == b.blendcontrol && a.color_mask == b.color_mask && a.depthcontrol == b.depthcontrol &&
+           a.sc_mode_cntl == b.sc_mode_cntl && a.stencil_ref == b.stencil_ref && a.stencil_ref_bf == b.stencil_ref_bf &&
+           a.surf_info == b.surf_info && a.color_info == b.color_info && a.depth_info == b.depth_info &&
+           a.edram_mode == b.edram_mode && a.ps_rt_mask == b.ps_rt_mask && a.ps_writes_depth == b.ps_writes_depth &&
+           !memcmp(a.color_info_mrt, b.color_info_mrt, sizeof a.color_info_mrt) && !memcmp(a.blend_mrt, b.blend_mrt, sizeof a.blend_mrt) &&
+           !memcmp(a.viewport, b.viewport, sizeof a.viewport) && !memcmp(a.scissor, b.scissor, sizeof a.scissor);
+}
+
 // ---- untiling (LSWTCS_GLUNTILE, default on) -----------------------------------------------------
 // The game renders its world with predicated tiling: the whole draw list once per EDRAM tile (1280x704 frame:
 // tiles of 320 / 320 / 128 rows), each tile with the viewport moved up by the tile's window offset (Xenia's
@@ -2405,8 +2473,9 @@ PresentSrc replay() {
     GLuint ebo_bound = g_arena;   // arena_upload bound the arena as the index buffer
     const uint64_t t_loop = gp_now(), t_loop_in = g_rp_scoped;
     LswGpuDrawRec rmod;   // a record with the untiling changes (scissor extended / resolve rows shifted)
-    for (const uint32_t rec_order : ut.order) {
-        const size_t rec_i = rec_order;
+    size_t inst_retry = 0;   // no run search before this position (its program is still compiling)
+    for (size_t ord_i = 0; ord_i < ut.order.size(); ++ord_i) {
+        const size_t rec_i = ut.order[ord_i];
         const LswGpuDrawRec& r_orig = f.draws[rec_i];
         const LswGpuDrawRec* rp_ = &r_orig;
         if (ut.act[rec_i] == UT_EXTEND) {
@@ -2528,6 +2597,26 @@ PresentSrc replay() {
         rp_close(RP_RT, t_rt, t_rt_in);
         // 4. Program, constants, textures, state, draw.
         const uint64_t t_bind = gp_now(), t_bind_in = g_rp_scoped;
+        uint32_t inst_n = 1;
+        const uint32_t inst_stride = (r.cb_vsf_size + 255u) & ~255u;
+        if (inst_on() && ord_i >= inst_retry && !r.gs_type && !r.tile_repeat && r.cb_vsf_size && inst_stride <= 4096 && !g_gpuprof_frame) {
+            const uint32_t most = uint32_t(std::min<size_t>(kInstUboMax / inst_stride, ut.order.size() - ord_i));
+            for (; inst_n < most; ++inst_n) {
+                const uint32_t j = ut.order[ord_i + inst_n];
+                const LswGpuDrawRec& q = f.draws[j];
+                if (q.cb_vsf_off != r.cb_vsf_off + inst_n * inst_stride || dead[j] || ut.act[j] != ut.act[rec_i] ||
+                    (ut.act[j] != UT_NONE && (ut.arg[j] != ut.arg[rec_i] || ut.arg2[j] != ut.arg2[rec_i])) || !inst_same(r_orig, q)) break;
+                bool resident = true;   // an upload between two draws keeps them apart
+                for (uint32_t k = 0; k < q.range_count; ++k) resident &= f.ranges[q.first_range + k].arena_off == kLswRangeResident;
+                if (!resident) break;
+            }
+            if (inst_n >= kInstMin) {
+                if (const GLuint ip = inst_program(vs, ps, inst_stride)) prog = ip;
+                else { inst_retry = ord_i + inst_n; ++g_inst_wait; inst_n = 1; }
+            } else {
+                inst_n = 1;
+            }
+        }
         g_sc.use_program(prog);
         if (!swz.empty() && !view_swizzle_on()) {   // system constants with the resolved textures' swizzles
             uint8_t sys[kLswGlClipPlaneOffset];
@@ -2553,7 +2642,7 @@ PresentSrc replay() {
         // flung a vertex of Yoda across the screen (Switch 2026-10-11).
         static const bool cb_padded = [] { const char* e = getenv("LSWTCS_CBPAD"); return !(e && e[0] == '0'); }();
         auto float_cb_size = [](uint32_t size) { return cb_padded && size >= 256 * 16 ? 512u * 16 : std::max<uint32_t>(size, 16); };
-        g_sc.bind_ubo(1, g_arena, r.cb_vsf_off, float_cb_size(r.cb_vsf_size));
+        g_sc.bind_ubo(1, g_arena, r.cb_vsf_off, inst_n > 1 ? GLsizeiptr(inst_n * inst_stride) : GLsizeiptr(float_cb_size(r.cb_vsf_size)));
         g_sc.bind_ubo(2, g_arena, r.cb_psf_off, float_cb_size(r.cb_psf_size));
         g_sc.bind_ubo(3, g_arena, r.cb_bool_off, 40 * 4);
         g_sc.bind_ubo(4, g_arena, r.cb_fetch_off, 192 * 4);
@@ -2582,13 +2671,13 @@ PresentSrc replay() {
         }
         if (g_capture_frame) {
             printf("[GLDRAWCAP] #%u prim %u gs %u n=%u ib=%u mode=%u pitch=%u msaa=%u col=%u/%u dep=%u nrt=%u blend=%08X cmask=%X "
-                   "zctl=%08X cull=%u vp=%.0f,%.0f,%.0fx%.0f sc=%u,%u..%u,%u ps=%s vs=%016llX ps=%016llX gs=%016llX prog=%u |%s\n", draw_i - 1,
+                   "zctl=%08X cull=%u vp=%.0f,%.0f,%.0fx%.0f sc=%u,%u..%u,%u ps=%s vs=%016llX ps=%016llX gs=%016llX prog=%u inst=%u |%s\n", draw_i - 1,
                    r.topology, r.gs_type, r.vertex_count,
                    r.ib_count, r.edram_mode, r.surf_info & 0x3FFF, (r.surf_info >> 16) & 3, r.color_info & 0xFFF,
                    (r.color_info >> 16) & 0xF, r.depth_info & 0xFFF, dt.nrt, r.blendcontrol, r.color_mask, r.depthcontrol,
                    r.sc_mode_cntl & 7, r.viewport[0], r.viewport[1], r.viewport[2], r.viewport[3],
                    r.scissor[0], r.scissor[1], r.scissor[2], r.scissor[3], ps ? "y" : "n",
-                   (unsigned long long)vs->key, (unsigned long long)(ps ? ps->key : 0), (unsigned long long)(gs ? gs->key : 0), prog,
+                   (unsigned long long)vs->key, (unsigned long long)(ps ? ps->key : 0), (unsigned long long)(gs ? gs->key : 0), prog, inst_n,
                    g_unit_log.c_str());
             dump_capture_glsl(vs);
             dump_capture_glsl(ps);
@@ -2610,7 +2699,12 @@ PresentSrc replay() {
             GLsizei count = GLsizei(r.ib_count ? r.ib_count : r.vertex_count);
             if (g_gpuprof_frame) g_gpuprof_verts += uint64_t(count);
             if (g_gpuprof_novtx) count = std::min<GLsizei>(count, 6);   // DIAG
-            if (r.ib_count)
+            if (inst_n > 1 && r.ib_count)
+                glDrawElementsInstanced(mode, count, r.ib_32bit ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
+                                        reinterpret_cast<const void*>(uintptr_t(r.ib_off)), GLsizei(inst_n));
+            else if (inst_n > 1)
+                glDrawArraysInstanced(mode, 0, count, GLsizei(inst_n));
+            else if (r.ib_count)
                 glDrawElements(mode, count, r.ib_32bit ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
                                reinterpret_cast<const void*>(uintptr_t(r.ib_off)));
             else
@@ -2634,8 +2728,22 @@ PresentSrc replay() {
             fflush(stdout);
         }
         ++drawn;
+        if (inst_n > 1) {   // the run's other records are done
+            ++g_inst_calls; g_inst_draws += inst_n;
+            ord_i += inst_n - 1; draw_i += inst_n - 1; drawn += inst_n - 1; by_gs[0] += inst_n - 1;
+        }
     }
     rp_close(RP_LOOP, t_loop, t_loop_in);
+    {   // [GLINST] per 300 replays
+        static uint64_t n = 0, drawn_sum = 0, calls0 = 0, draws0 = 0, wait0 = 0;
+        drawn_sum += drawn;
+        if (++n % 300 == 0) {
+            printf("[GLINST] per replay: %llu draws, %llu of them merged into %llu instanced calls; %llu runs waited for their program\n",
+                   (unsigned long long)(drawn_sum / 300), (unsigned long long)((g_inst_draws - draws0) / 300),
+                   (unsigned long long)((g_inst_calls - calls0) / 300), (unsigned long long)(g_inst_wait - wait0));
+            drawn_sum = 0; calls0 = g_inst_calls; draws0 = g_inst_draws; wait0 = g_inst_wait;
+        }
+    }
     RpScope rp_tail(RP_TAIL);
     // Present source: the resolve target at the frontbuffer address, else colour RT 0 of pitch 1280.
     const char* shown = "scene";
