@@ -3,7 +3,7 @@
 
 Usage: eden_route.py <nro> <env file> <out dir> [K=V ...] [--macro FILE] [--after SECONDS] [--shots N]
 The runtime reads the inputs from the file pad_now (LSWTCS_PADFILE=1, win32_switch.cpp). The emulated SD's env.txt is
-put back at the end. Only the emulator process this script started is closed.
+put back at the end. LSWTCS_GLINSTFLUSH=1 works around Eden losing instances 2..n of instanced draws. Only the emulator process this script started is closed.
 """
 import os, re, shutil, subprocess, sys, time, glob
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
@@ -33,7 +33,7 @@ def main():
     def alive(): return proc.poll() is None
     try:
         with open(envp, 'wb') as f:
-            f.write(open(envf, 'rb').read() + b'\nLSWTCS_PADFILE=1\n' + '\n'.join(extra).encode() + b'\n')
+            f.write(open(envf, 'rb').read() + b'\nLSWTCS_PADFILE=1\nLSWTCS_GLINSTFLUSH=1\n' + '\n'.join(extra).encode() + b'\n')
         proc = subprocess.Popen([os.path.join(ROOT, 'Eden', 'eden-cli.exe'), run], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         batch = []
         def flush():

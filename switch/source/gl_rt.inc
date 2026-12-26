@@ -402,6 +402,19 @@ static int direct_present_mode() {
     static const int m = [] { const char* e = getenv("LSWTCS_DIRECTPRESENT"); return e ? int(strtol(e, nullptr, 0)) : 1; }();
     return m;
 }
+// DIAG (LSWTCS_GLNOCOPY, live: `usblink.py cmd set LSWTCS_GLNOCOPY=7`): leave out resolve copies, to price what zero-copy
+// resolves could save at most. Bits: 1 depth sources, 2 colour of 1280 or more pixels a row, 4 smaller colour. The picture is
+// wrong meanwhile (the destination keeps its last contents); clears, bookkeeping and the direct present are unchanged.
+uint32_t nocopy_mask() {
+    static uint64_t at = ~0ull; static uint32_t m = 0;
+    if (at != g_replays) {
+        at = g_replays;
+        const char* e = getenv("LSWTCS_GLNOCOPY");
+        const uint32_t now = e ? uint32_t(strtoul(e, nullptr, 0)) : 0;
+        if (now != m) { m = now; printf("[GLRT] resolve copies left out: mask %u (replay %llu)\n", m, (unsigned long long)g_replays); fflush(stdout); }
+    }
+    return m;
+}
 void do_resolve(const LswGpuDrawRec& r, bool copy = true, bool clears = true) {
     uint32_t sx, sy; msaa_scale(r.surf_info, sx, sy);
     const bool depth_src = r.rs_src >= 4;
@@ -471,7 +484,9 @@ void do_resolve(const LswGpuDrawRec& r, bool copy = true, bool clears = true) {
                     ++g_gl_epoch;
                     g_presented_direct = true; g_direct_src = src->t;
                 }
-                if (!direct || direct_present_mode() == 2)
+                const uint32_t skip_bit = depth_src ? 1u : w >= 1280 ? 2u : 4u;
+                const bool left_out = dst->frame && (nocopy_mask() & skip_bit);   // DIAG; the first copy into a target always runs
+                if ((!direct || direct_present_mode() == 2) && !left_out)
                     blit(src->t, dst->t, r.rs_dest_x, dy, w, h, x0 - r.rs_dest_x, y0 - dy, mode, int32_t(sx), int32_t(sy));
                 dst->swap = r.rs_dest_swap != 0;
                 dst->frame = ++g_resolve_seq;

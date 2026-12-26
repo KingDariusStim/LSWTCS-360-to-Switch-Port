@@ -1079,7 +1079,7 @@ void gpu_prof_finish() {
         const GpuStamp& s = g_gpq_labels[i];
         by_kind[s.kind] += d;
         ++cnt[s.kind];
-        if (s.prog) { ProgCost& c = by_prog[s.prog]; c.ns += d; ++c.draws; c.ps_key = s.ps_key; }
+        if (s.prog && s.kind != GK_RESOLVE) { ProgCost& c = by_prog[s.prog]; c.ns += d; ++c.draws; c.ps_key = s.ps_key; }
     }
     const uint64_t total = n > 1 && t[n - 1] > t[0] ? t[n - 1] - t[0] : 0;
     const char* variant = g_gpuprof_nostate ? " PIXELS+VERTS+UBO+TEX+STATE OFF" : g_gpuprof_notex ? " PIXELS+VERTS+UBO+TEX OFF"
@@ -1103,10 +1103,14 @@ void gpu_prof_finish() {
     // count, scissor size.
     { static const char* const kKind[GK_N] = {"start", "plain", "points", "rects", "quads", "resolve", "present", "texsrc", "other"};
       std::vector<std::pair<uint64_t, size_t>> items;
-      for (size_t i = 1; i < n; ++i) { const uint64_t d = t[i] > t[i - 1] ? t[i] - t[i - 1] : 0; if (d >= 200000) items.push_back({d, i}); }
+      for (size_t i = 1; i < n; ++i) { const uint64_t d = t[i] > t[i - 1] ? t[i] - t[i - 1] : 0; if (d >= (g_gpq_labels[i].kind == GK_RESOLVE ? 50000u : 200000u)) items.push_back({d, i}); }
       std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-      for (size_t k = 0; k < items.size() && k < 24; ++k) {
+      for (size_t k = 0; k < items.size() && k < 48; ++k) {
           const GpuStamp& s = g_gpq_labels[items[k].second];
+          if (s.kind == GK_RESOLVE) {   // labelled by do_resolve's caller: destination, copied or only cleared, source, size
+              printf("[GLGPU]   item resolve #%u -> %08X: %.2f ms, copy %u, %s source, %ux%u\n", s.draw, s.prog, items[k].first / 1e6, s.count & 1, (s.count >> 1) >= 4 ? "depth" : "colour", s.sw, s.sh);
+              continue;
+          }
           printf("[GLGPU]   item %s #%u prog %u: %.2f ms, %u verts, scissor %ux%u\n", kKind[s.kind], s.draw, s.prog, items[k].first / 1e6, s.count, s.sw, s.sh);
       }
     }
@@ -2566,7 +2570,8 @@ PresentSrc replay() {
                     do_resolve(r, copy);
                 }
                 ++resolves;
-                gpu_stamp(GK_RESOLVE);
+                gpu_stamp(GK_RESOLVE, r.rs_dest, 0, draw_i - 1, (copy ? 1u : 0u) | (r.rs_src << 1),
+                          uint32_t(r.rs_rect[2] - r.rs_rect[0]), uint32_t(r.rs_rect[3] - r.rs_rect[1]));
             }
             continue;
         }
@@ -2707,6 +2712,14 @@ PresentSrc replay() {
                    r.scissor[0], r.scissor[1], r.scissor[2], r.scissor[3], ps ? "y" : "n",
                    (unsigned long long)vs->key, (unsigned long long)(ps ? ps->key : 0), (unsigned long long)(gs ? gs->key : 0), prog, inst_n,
                    g_unit_log.c_str());
+            if (inst_n > 1)   // DIAG: each instance's own constants (world matrix rows are among them)
+                for (uint32_t k = 0; k < inst_n && k < 12; ++k) {
+                    const uint32_t o = r.cb_vsf_off + k * inst_stride;
+                    const float* c = reinterpret_cast<const float*>(f.arena.data() + o);
+                    char line[900]; int len = 0;
+                    for (uint32_t j = 0; j < r.cb_vsf_size / 16 && j < 16 && len < 800; ++j) len += snprintf(line + len, sizeof line - len, " c%u(%.4g %.4g %.4g %.4g)", j, c[j * 4], c[j * 4 + 1], c[j * 4 + 2], c[j * 4 + 3]);
+                    printf("[GLINSTC] #%u.%u off %u:%s\n", draw_i - 1, k, o, line);
+                }
             dump_capture_glsl(vs);
             dump_capture_glsl(ps);
             dump_capture_glsl(gs);
@@ -2727,7 +2740,16 @@ PresentSrc replay() {
             GLsizei count = GLsizei(r.ib_count ? r.ib_count : r.vertex_count);
             if (g_gpuprof_frame) g_gpuprof_verts += uint64_t(count);
             if (g_gpuprof_novtx) count = std::min<GLsizei>(count, 6);   // DIAG
-            if (inst_n > 1 && r.ib_count)
+            // DIAG (LSWTCS_GLINST=2): the per-instance program, but one ordinary draw per instance with its own block bound
+            static const bool inst_split = [] { const char* e = getenv("LSWTCS_GLINST"); return e && e[0] == '2'; }();
+            if (inst_n > 1 && inst_split) {
+                for (uint32_t k = 0; k < inst_n; ++k) {
+                    glBindBufferRange(GL_UNIFORM_BUFFER, 1, g_arena, r.cb_vsf_off + k * inst_stride, inst_stride);
+                    if (r.ib_count) glDrawElements(mode, count, r.ib_32bit ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, reinterpret_cast<const void*>(uintptr_t(r.ib_off)));
+                    else glDrawArrays(mode, 0, count);
+                }
+                g_sc.ubo[1].buf = ~0u;
+            } else if (inst_n > 1 && r.ib_count)
                 glDrawElementsInstanced(mode, count, r.ib_32bit ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
                                         reinterpret_cast<const void*>(uintptr_t(r.ib_off)), GLsizei(inst_n));
             else if (inst_n > 1)
@@ -2737,6 +2759,12 @@ PresentSrc replay() {
                                reinterpret_cast<const void*>(uintptr_t(r.ib_off)));
             else
                 glDrawArrays(mode, 0, count);
+            // Emulator only (LSWTCS_GLINSTFLUSH=1, set by eden_route.py): Eden keeps instances 2..n of a draw until the next
+            // draw begins and then draws them with that draw's shader and constants, so the group's other objects vanish
+            // (hub chairs, 2026-12-26; DrawManager::DrawDeferred). One vertex, no triangle, makes it draw them now. The
+            // console draws every instance at once and does not need it.
+            static const bool inst_flush = env_on("LSWTCS_GLINSTFLUSH", false);
+            if (inst_flush && inst_n > 1 && !inst_split) glDrawArrays(mode, 0, 1);
         }
         if (first_use) {
             glFinish();

@@ -458,3 +458,12 @@ Profile through the log, no `get`: `LSWTCS_SAMPLEPROF=1 LSWTCS_SAMPLEPROF_LOG=1`
 - The recorded hub walk misses the level door now and then (2 of 9 runs; the Plus press then opens the pause menu): count a run only if
   `SAMPLEPROF_HOLD=0` was sent and several `[CPSTAT]` lines show > 5000 draws. `No such device` after a macro timeout is only
   usblink closing.
+- **Hub chairs vanishing / flickering = the EMULATOR, not the instanced draws (12-26, user report "chairs were flickering")**: Eden draws
+  instance 0 at once and keeps instances 2..n until the next draw begins, then draws them with THAT draw's shader and constants
+  (`DrawManager::DrawBegin` / `DrawDeferred`). Same program and constants with one ordinary draw per object (`LSWTCS_GLINST=2`, DIAG):
+  all chairs there. Workaround `LSWTCS_GLINSTFLUSH=1` (a one-vertex draw after each group; set by eden_route.py, off on the console):
+  all chairs there, standing and walking; Ep 6 L3 plants right. By the driver code the console draws every instance itself, but its hub was
+  NOT looked at for this. If chairs flicker there too, compare with `LSWTCS_GLINST=0`.
+  Emulator pictures of instanced groups from before this are not evidence.
+- DIAG added: `[GLINSTC]` (constants per instance in a capture), `LSWTCS_GLNOCOPY` (live, bits 1 depth / 2 wide colour / 4 small colour: leave out
+  resolve copies to price zero-copy), resolve items labelled in the GPU profile. Not yet run on the console.
