@@ -3419,6 +3419,39 @@ static std::vector<CpSplitEv> g_ev; static size_t g_ev_head = 0;
 static std::vector<uint8_t> g_side;
 static inline void side_align() { while (g_side.size() & 3) g_side.push_back(0); }
 static uint32_t g_cp_walk_draws = 0;          // draw events queued in the frame the walk is in
+// [FRAMEWATCH]: names what the walk is reading when one frame explodes. 2026-12-24: >32k draws and a 325 MB journal within
+// 2 s, no SWAP published, bad_alloc on the CP thread (HANDOFF_2026-12-22_evening.md 2k). Logging only, nothing is dropped.
+// Thresholds sit above the heaviest real frames (4-12k draws) and double after each report; no allocation in here.
+struct FwIb { uint32_t addr, len, pos, wptr, draws, jr_kb; uint8_t depth, swap; };
+static FwIb g_fw[512]; static uint64_t g_fw_n = 0, g_fw_frame0 = 0;   // the last 512 IBs / SWAPs; g_fw_frame0: first of this frame
+static uint32_t g_fw_pos = 0, g_fw_w = 0, g_fw_steps = 0, g_fw_draw_next = 16000; static size_t g_fw_jr_next = size_t(16) << 20;
+static inline void fw_note(uint32_t addr, uint32_t len, int depth, bool swap) {
+    g_fw[g_fw_n++ & 511] = FwIb{addr, len, g_fw_pos, g_fw_w, g_cp_walk_draws, uint32_t(g_jr.size() >> 8), uint8_t(depth), uint8_t(swap)};
+}
+static void fw_report() {
+    static int shown = 0;
+    if (g_cp_walk_draws >= g_fw_draw_next) g_fw_draw_next *= 2;
+    if (g_jr.size() >= g_fw_jr_next) g_fw_jr_next *= 2;
+    if (++shown > 12) return;
+    uint8_t* base = g_base;
+    const uint64_t in_frame = g_fw_n - g_fw_frame0, have = std::min<uint64_t>(g_fw_n, 512), mine = std::min(in_frame, have);
+    printf("[FRAMEWATCH] #%d: %u draws in one frame, journal %zu MB (%zu MB pending), events %zu pending | walk ring pos %u of %u, wptr at entry %u now %u, steps %u, rptr %u | %llu IBs since the SWAP\n",
+           shown, g_cp_walk_draws, g_jr.size() >> 18, (g_jr.size() - std::min(g_jr_head, g_jr.size())) >> 18, g_ev.size() - g_ev_head,
+           g_fw_pos, g_rb_size >> 2, g_fw_w, PPC_LOAD_U32(0x7FC80714u), g_fw_steps, g_rb_rptr_dwords, (unsigned long long)in_frame);
+    static uint8_t seen[512]; memset(seen, 0, sizeof seen);   // the frame's IBs by address: a repeated one stands out
+    int lines = 0;
+    for (uint64_t i = g_fw_n - mine; i < g_fw_n && lines < 24; ++i) {
+        const FwIb& a = g_fw[i & 511]; if (seen[i & 511] || a.swap) continue;
+        uint32_t c = 0; for (uint64_t k = i; k < g_fw_n; ++k) { const FwIb& b = g_fw[k & 511]; if (!b.swap && b.addr == a.addr && b.len == a.len) { seen[k & 511] = 1; ++c; } }
+        printf("[FRAMEWATCH]   IB %08X/%u depth %u: x%u of the last %llu\n", a.addr, a.len, a.depth, c, (unsigned long long)mine); ++lines;
+    }
+    for (uint64_t i = g_fw_n - std::min<uint64_t>(have, 40); i < g_fw_n; ++i) {
+        const FwIb& a = g_fw[i & 511];
+        printf("[FRAMEWATCH]   last: %s %08X/%u depth %u ring %u wptr %u draws %u journal %u KB\n", a.swap ? "SWAP" : "IB", a.addr, a.len, a.depth, a.pos, a.wptr, a.draws, a.jr_kb);
+    }
+    fflush(stdout);
+}
+static inline void fw_check() { if (__builtin_expect(g_cp_walk_draws >= g_fw_draw_next || g_jr.size() >= g_fw_jr_next, 0)) fw_report(); }
 static std::atomic<bool> g_cp_req_flag{false};   // a guest thread asked the CP thread for something (pass 2 yields to the walk)
 static std::atomic<uint64_t> g_cp_kick_hooks{0};   // ring kicks seen by the recompiled-code hook (ppc_cp_kick_hook)
 static bool g_cp_kick_flag = false;                  // set by the hook under g_cp_mtx: ends the CP loop's timed wait (a bare notify would not: its predicate re-arms it)
@@ -3843,6 +3876,7 @@ static uint64_t g_p2_forced = 0;   // CP split: SWAPs at which the walk had to r
 static void geom_swap_packet(uint32_t swap_fb) {
     if (!cpsplit_on()) { geom_swap_packet_do(swap_fb, true); return; }
     CpSplitEv ev{}; ev.kind = 2; ev.swap_fb = swap_fb;
+    fw_note(swap_fb, 0, 0, true); g_fw_frame0 = g_fw_n; g_fw_draw_next = 16000; g_fw_jr_next = std::max(size_t(16) << 20, g_jr.size() * 2);
     if (g_cp_walk_draws) {   // draws queued: the record frame is published at this event and the walk moves to the other slot
         if (g_cp_walk != &g_gpu_frame_build) { ++g_p2_forced; cp_pass2_run(1); }   // pass 2 still on the frame before: through its SWAP first
         ev.rec1 = 1;
@@ -4740,7 +4774,7 @@ static bool gpu_record_draw(uint32_t initiator, uint32_t dma_base, uint32_t dma_
 #endif
         ev.rec1 = rec ? 1 : 0;
         if (rec || ev.tskip) {
-            ev.jend = uint32_t(g_jr.size()); g_ev.push_back(ev); ++g_cp_walk_draws;
+            ev.jend = uint32_t(g_jr.size()); g_ev.push_back(ev); ++g_cp_walk_draws; fw_check();
             if (!t_cp_thread) cp_pass2_run(2);
         }
         return rec;
@@ -5462,6 +5496,7 @@ static void pm4_extract_ib(uint32_t phys_addr, uint32_t dword_count, int depth) 
     if (ibmask) phys_addr &= 0x1FFFFFFFu;
     uint32_t guest_base = phys_addr + 0x80000000u;
     if (guest_base < 0x80000000u || guest_base >= 0xA0000000u) { reject(2); return; }
+    if (cpsplit_on()) { fw_note(phys_addr, dword_count, depth, false); fw_check(); }
     ++g_gpuprof[GP_N_IB]; g_gpuprof[GP_IB_DWORDS] += dword_count; if (g_tskip_repeat) ++g_gpuprof[GP_N_IB_REPEAT];
     // One host pointer per IB instead of a fold + host translation per dword (the walk re-reads the same
     // IBs ~75 times a frame for predicated tiling; per-dword ppc_fold/lsw_host/ib_read were ~25% of the
@@ -6336,6 +6371,7 @@ static void pm4_process_ring_flat_impl(bool allow_drain) {
         else if (pass) { uint32_t w2 = PPC_LOAD_U32(0x7FC80714u) % rbd; std::atomic_thread_fence(std::memory_order_acquire); if (w2 == w || pos != w) break; w = w2; }
         while (pos != w && steps < rbd) {
             uint32_t hdr = rb_read(pos), type = hdr >> 30, adv = 1;
+            g_fw_pos = pos; g_fw_w = w; g_fw_steps = steps;
             if (type == 0) {
                 uint32_t cnt = ((hdr >> 16) & 0x3FFF) + 1, reg = hdr & 0x7FFF; bool one = (hdr >> 15) & 1u;
                 for (uint32_t i = 0; i < cnt; ++i) { uint32_t r = one ? reg : reg + i, v = rb_read(pos + 1 + i);

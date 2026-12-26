@@ -317,3 +317,9 @@ Log: `switch/hwlogs/recording_memfix5_oom_20261224.log` (local only). No capture
 - Next: log the ring positions and the IB list (address, length, draws) when a frame passes ~8,000 draws or the journal
   passes ~32 MB; fix the cause from that. (Heavy levels really do reach 4-12k draws, so 8,000 is a log threshold, not a cap.)
 - memfix5's emergency drain did not run (0 retried): the failed request was above its 32 MB limit.
+
+**2k update (2026-12-26):** the SD log of that run ends at the same abort and adds nothing; no matching Atmosphère report was found.
+The console was unattended, idling in a level (~720-950 draws a replay in the last hour or so), so an idle run is a valid repro.
+`lswtcs_framewatch` (sha256 901ee8e7..., on the SD as lswtcs.nro since 2026-12-26 00:18) = memfix5 + `[FRAMEWATCH]` logging:
+at 16,000 draws in one frame or a 64 MB journal (doubling after each report, 12 reports at most) it prints the ring position,
+write pointer, IBs since the SWAP grouped by address, and the last 40 IBs / SWAPs. Logging only: the crash is NOT fixed.
