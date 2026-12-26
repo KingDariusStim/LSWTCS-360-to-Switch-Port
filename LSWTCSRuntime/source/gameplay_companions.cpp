@@ -6,8 +6,9 @@
 //    bit (4) instead, so it counts like a second player's. Bosses (SetBoss) stay the player's job.
 //
 // 2. Enemy numbers (LSWTCS_ENEMYMUL, default 1.5; 1 = off). Each armed, non-droid, computer-controlled party member
-//    multiplies the crowd enemies by this factor (two companions: 1.5 * 1.5 = 2.25). Whenever a crowd enemy becomes
-//    active, the surplus is added up and whole extra enemies are created beside it with the same type and script.
+//    multiplies the crowd enemies by this factor (two companions: 1.5 * 1.5 = 2.25). Enemies of one type
+//    that become active together (less than a second apart) are a group, and a group's new size is rounded down (user's
+//    rule): at 1.5x, 1 stays 1, 2 -> 3, 3 -> 4. The extras are created beside the others with the same type and script.
 //    Extras belong to no AI set, so the level's own set counts do not see them, and they do not respawn by themselves.
 //    Only in the scenes of kScenes: scenes whose scripts wait for enemies to be dead, count them exactly or count kills
 //    are left out (survey of all .scp files, see HANDOFF_2026-12-26_companions.md), as are bonus, vehicle and boss
@@ -17,6 +18,7 @@
 // LSWTCS_ENEMYSCENES=all ignores the scene list (test only). [ALLY] lines log scene changes, extras and first kills.
 #include "../../Convert 360/LSWTCS/output/ppc_context.h"
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +32,11 @@ extern PPC_FUNC(sub_821AB820);          // script command GoToNewLevel (r6 argum
 extern PPC_FUNC(sub_82420F78);          // network game running? (as script condition NetworkGameOnGoing, 0x82196FE8)
 
 namespace {
+// To the RAM trace and to stdout (the USB link); play builds run without LSWTCS_TRACE.
+void ally_log(const char* fmt, ...) {
+    char s[256]; va_list ap; va_start(ap, fmt); vsnprintf(s, sizeof s, fmt, ap); va_end(ap);
+    dbg_ram("%s", s); printf("%s", s);
+}
 constexpr uint32_t kObjCount = 0x8309DEB0, kObjBase = 0x8309DEB4, kObjSize = 4368, kMaxObj = 64;
 constexpr uint32_t kParty = 0x8309E260;       // 8 pointers
 constexpr uint32_t kLevelMgr = 0x82EF359C;    // -> +296 current level record, name at +0x40
@@ -38,11 +45,12 @@ constexpr uint32_t kChallenge = 0x82FA04C8, kMission = 0x830C0E10;
 constexpr int kKeepFree = 14, kMaxExtras = 16;
 
 const char* const kScenes[] = {
-    "cruiser_a", "cruiser_f", "cruiser_g", "deathstarescape_a", "deathstarescape_b", "dooku_b", "endorbattle_c",
-    "factory_b", "factory_d", "factory_g", "gungan_a", "gungan_b", "gungan_e", "hothbattle_d", "hothescape_d",
-    "jabbaspalace_a", "jabbaspalace_b", "kashyyyk_b", "kashyyyk_d", "maul_b", "negotiations_b", "rescue_b",
-    "rescue_e", "retake_a", "retake_b", "retake_d", "retake_e", "retake_f", "tatooine_c", "tatooine_d",
-    "tatooine_e", "temple_b", "temple_c",
+    "cruiser_a", "cruiser_b", "cruiser_f", "cruiser_g", "deathstarescape_a", "deathstarescape_b",
+    "deathstarrescue_c", "dooku_b", "endorbattle_a", "endorbattle_c", "factory_b", "factory_d", "factory_f",
+    "factory_g", "gungan_a", "gungan_b", "gungan_c", "gungan_e", "hothbattle_d", "hothescape_a", "hothescape_d",
+    "jabbaspalace_a", "jabbaspalace_b", "kashyyyk_b", "kashyyyk_d", "negotiations_a", "negotiations_b",
+    "negotiations_c", "rescue_b", "rescue_c", "rescue_e", "retake_a", "retake_b", "retake_d", "retake_e",
+    "retake_f", "tatooine_b", "tatooine_c", "tatooine_d", "tatooine_e", "temple_a", "temple_b", "temple_c",
 };
 // Crowd enemies by the start of the character name.
 const char* const kCrowd[] = {
@@ -97,7 +105,9 @@ bool crowd(uint8_t* base, uint32_t o) {
 
 struct Slot { bool on, extra; uint16_t type; };
 Slot g_slot[kMaxObj];
-uint32_t g_level; bool g_scene; float g_pending; int g_side; uint32_t g_made;
+uint32_t g_level; bool g_scene; int g_side; uint32_t g_made, g_frame;
+struct Group { uint32_t last; int size, made; };           // the current group of each enemy type
+Group g_group[340];
 
 uint32_t make_extra(PPCContext& ctx, uint8_t* base, uint32_t o) {
     const uint32_t script = PPC_LOAD_U32(o + 712);             // the script it was created with; name at +8
@@ -138,7 +148,7 @@ void goto_level(PPCContext& ctx, uint8_t* base) {
     for (int i = 0; i <= n && i < 80; ++i) PPC_STORE_U8(str + i, uint8_t(a[i]));
     PPC_STORE_U32(args, str);
     c.r3.u64 = c.r4.u64 = c.r5.u64 = 0; c.r6.u64 = args; c.r7.u64 = 1; c.r8.u64 = 1;
-    dbg_ram("[ALLY] test jump to '%s'\n", to);
+    ally_log("[ALLY] test jump to '%s'\n", to);
     sub_821AB820(c, base);
 }
 
@@ -146,13 +156,14 @@ void crowd_frame(PPCContext& ctx, uint8_t* base) {
     static const float mul = env_f("LSWTCS_ENEMYMUL", 1.5f);
     static const bool all = getenv("LSWTCS_ENEMYSCENES") && !strcmp(getenv("LSWTCS_ENEMYSCENES"), "all");
     if (!(mul > 1.0f)) return;
+    ++g_frame;
     const uint32_t mgr = PPC_LOAD_U32(kLevelMgr), lvl = gptr(mgr) ? PPC_LOAD_U32(mgr + 296) : 0;
     if (lvl != g_level) {
         char s[64]; gstr(base, lvl ? lvl + 0x40 : 0, s, sizeof s);
         g_scene = all;
         for (const char* k : kScenes) if (!strcmp(k, s)) g_scene = true;
-        g_level = lvl; g_pending = 0; memset(g_slot, 0, sizeof g_slot);
-        dbg_ram("[ALLY] scene '%s': extra enemies %s\n", s, g_scene ? "allowed" : "off");
+        g_level = lvl; memset(g_slot, 0, sizeof g_slot); memset(g_group, 0, sizeof g_group);
+        ally_log("[ALLY] scene '%s': extra enemies %s\n", s, g_scene ? "allowed" : "off");
     }
     const uint32_t objs = PPC_LOAD_U32(kObjBase); const uint32_t cnt = PPC_LOAD_U32(kObjCount);
     if (!g_scene || !gptr(objs) || cnt > kMaxObj) return;
@@ -183,12 +194,18 @@ void crowd_frame(PPCContext& ctx, uint8_t* base) {
     { PPCContext c = ctx; c.r1.u64 = (ctx.r1.u32 - 512) & ~15u; c.r3.u64 = 0x830B79C0; c.r4.u64 = 1;
       sub_82420F78(c, base); if (c.r3.u32 & 0xFF) return; }
     const float extra = powf(mul, float(allies)) - 1.0f;
+    constexpr uint32_t kGap = 60;                              // frames without a new one of the type: next group
     for (int k = 0; k < nf; ++k) {
         const uint32_t o = objs + fresh[k] * kObjSize;
         if (!crowd(base, o) || PPC_LOAD_U32(o + 3292)) continue;   // 3292: riding or ridden
-        g_pending += extra;
-        while (g_pending >= 0.999f) {
-            g_pending -= 1.0f;
+        const uint32_t type = PPC_LOAD_U16(o + 4220);
+        if (type >= 340) continue;
+        Group& g = g_group[type];
+        if (g_frame - g.last > kGap) g.size = g.made = 0;
+        g.last = g_frame; ++g.size;
+        const int want = int(float(g.size) * extra + 0.001f);  // rounded down
+        while (g.made < want) {
+            ++g.made;
             if (used >= int(kMaxObj) - kKeepFree || extras >= kMaxExtras) continue;   // no room: dropped
             const uint32_t n = make_extra(ctx, base, o);
             if (!n) continue;
@@ -196,7 +213,7 @@ void crowd_frame(PPCContext& ctx, uint8_t* base) {
             if (i < kMaxObj) g_slot[i] = Slot{true, true, PPC_LOAD_U16(n + 4220)};
             ++used; ++extras; ++g_made;
             char s[48]; type_name(base, o, s, sizeof s);
-            if (g_made <= 400) dbg_ram("[ALLY] extra %s #%u (allies %d, extras alive %d, slots %d/64)\n", s, g_made, allies, extras, used);
+            if (g_made <= 400) ally_log("[ALLY] extra %s #%u (group of %d, allies %d, extras alive %d, slots %d/64)\n", s, g_made, g.size, allies, extras, used);
         }
     }
 }
@@ -217,7 +234,7 @@ PPC_FUNC(sub_82185DA8) {
         static uint32_t kills = 0;
         if (++kills <= 200) {
             char s[48], v[48]; type_name(base, a, s, sizeof s); type_name(base, t, v, sizeof v);
-            dbg_ram("[ALLY] kill #%u: %s -> %s\n", kills, s, v);
+            ally_log("[ALLY] kill #%u: %s -> %s\n", kills, s, v);
         }
     }
 }
