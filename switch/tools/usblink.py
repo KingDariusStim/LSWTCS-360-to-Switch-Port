@@ -49,6 +49,7 @@ MACRO_HELP = """macro file: one step per line, # comments
   stick <L|R> <x> <y> <ms> [buttons] hold a stick (-1..1, y up) for ms, optionally with buttons
   wait <ms>
   waitlog <timeout ms> <text>       wait until the text has appeared in the console's log (cmd grep)
+  state <buttonsHex> <lx> <ly> <rx> <ry> <ms>   the whole pad for ms (what padmacro writes; timed from the first state)
   mark <text>                       printed (and written to the bench CSV) with the current time"""
 MAGIC = 0x5557534C
 T_CMD, T_DATA = 1, 2
@@ -272,7 +273,24 @@ def pad(link, buttons, ms, l=(0.0, 0.0), r=(0.0, 0.0), wait=True):
     return link.cmd(line, wait=wait, timeout=10)
 
 
+def padmacro(log, out):
+    """Turn the [PAD] lines (LSWTCS_PADLOG=1) of a recorded log into a macro of `state` lines with the player's timing."""
+    import re
+    pat = re.compile(r"\[PAD\] t=(\d+) b=([0-9A-Fa-f]+) l=(-?\d+),(-?\d+) r=(-?\d+),(-?\d+)")
+    ev = [m.groups() for m in map(pat.search, open(log, encoding="utf-8", errors="replace")) if m]
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(f"# {len(ev)} pad changes from {os.path.basename(log)}\n")
+        for i, e in enumerate(ev):
+            dur = int(ev[i + 1][0]) - int(e[0]) if i + 1 < len(ev) else 300
+            names = "+".join(n for n, bit in BUTTONS.items() if bit and int(e[1], 16) & bit and n not in ("START", "SELECT")) or "-"
+            ax = " ".join(str(max(-32767, min(32767, int(v)))) for v in e[2:6])   # full deflection logs 32768: over the axis range
+            f.write(f"state {e[1]} {ax} {dur}   # t={e[0]} {names}\n")
+        f.write("state 0 0 0 0 0 100\n")
+    print(f"[padmacro] {len(ev)} pad changes -> {out}")
+
+
 def run_macro(link, path, mark_hook=None):
+    clock = {}
     for raw in open(path, encoding="utf-8"):
         line = raw.split("#", 1)[0].strip()
         if not line:
@@ -289,10 +307,23 @@ def run_macro(link, path, mark_hook=None):
             buttons = w[5] if len(w) > 5 else "none"
             pad(link, buttons, ms, l=axis if side == "L" else (0, 0), r=axis if side == "R" else (0, 0), wait=False)
             time.sleep(ms / 1000.0)
+        elif op == "state" and len(w) == 7:
+            # timed against the first state since the last wait / waitlog, so the errors do not add up
+            ms = int(w[6])
+            if not clock:
+                clock["t0"], clock["at"] = time.time(), 0
+            if int(w[1], 16) == 0 and not any(int(v) for v in w[2:6]):
+                link.cmd("pad clear", wait=False)
+            else:
+                link.cmd(f"pad {w[1]} {w[2]} {w[3]} {w[4]} {w[5]} {ms + 300}", wait=False)
+            clock["at"] += ms
+            time.sleep(max(0.0, clock["t0"] + clock["at"] / 1000.0 - time.time()))
         elif op == "wait" and len(w) == 2:
+            clock.clear()
             time.sleep(int(w[1]) / 1000.0)
         elif op == "waitlog" and len(w) >= 3:
             # waitlog <timeout ms> <text...>: poll the console's log ring until the text has appeared
+            clock.clear()
             deadline = time.time() + int(w[1]) / 1000.0
             text = line.split(None, 2)[2]
             while True:
@@ -403,6 +434,10 @@ def main(argv):
         link.close()
         return
     if mode in ("restart", "deploy"):
+        macro_file = None   # --macro <file>: replay it once the console is back, then keep streaming the log
+        if "--macro" in argv:
+            i = argv.index("--macro"); macro_file = argv[i + 1]; del argv[i:i + 2]
+            open(macro_file).close()
         link = Link(show_log=not quiet, show_stats=False)
         if mode == "deploy":
             local = argv[1]
@@ -410,12 +445,17 @@ def main(argv):
             # still land there, or the restart runs the old binary (2026-12-22). A third argument overrides.
             link.put(local, argv[2] if len(argv) > 2 else "lswtcs.nro")
         link = restart_and_follow(link, quiet)
+        if macro_file:
+            run_macro(link, macro_file)
         try:
             while link.alive:
                 time.sleep(0.5)
         except KeyboardInterrupt:
             pass
         link.close()
+        return
+    if mode == "padmacro":   # padmacro <recorded log> <macro file>: no console needed
+        padmacro(argv[1], argv[2])
         return
     if mode == "pad":
         link = Link(show_log=not quiet, show_stats=False)

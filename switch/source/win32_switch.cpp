@@ -517,6 +517,21 @@ DWORD WINAPI nx_xinput_get_state(DWORD slot, void* out) {
     struct { DWORD packet; WORD buttons; BYTE lt, rt; SHORT lx, ly, rx, ry; } st{};
     u64 b = padGetButtons(&g_pad);
     const bool inj = armTicksToNs(armGetSystemTick()) < g_inject.until_ns.load(std::memory_order_relaxed);
+    // [PAD] log (LSWTCS_PADLOG=1; from LSW3PortMod): the REAL pad's state whenever it changes (HidNpadButton bits, sticks
+    // rounded to 1/8 of the range) with the time, for `usblink.py padmacro` (a macro with the player's timing).
+    // Injected input is not logged.
+    static const bool padlog = [] { const char* e = getenv("LSWTCS_PADLOG"); return e && e[0] == '1'; }();
+    if (padlog) {
+        const HidAnalogStickState pl = padGetStickPos(&g_pad, 0), pr = padGetStickPos(&g_pad, 1);
+        auto q = [](int32_t v) { return int((v + (v >= 0 ? 2048 : -2048)) / 4096); };   // -8..8
+        static u64 last_b = 0; static int last_q[4] = {0, 0, 0, 0};
+        const int cur[4] = {q(pl.x), q(pl.y), q(pr.x), q(pr.y)};
+        if (b != last_b || memcmp(cur, last_q, sizeof cur) != 0) {
+            last_b = b; memcpy(last_q, cur, sizeof cur);
+            printf("[PAD] t=%llu b=%llX l=%d,%d r=%d,%d\n", (unsigned long long)(armTicksToNs(armGetSystemTick()) / 1000000ull),
+                   (unsigned long long)b, cur[0] * 4096, cur[1] * 4096, cur[2] * 4096, cur[3] * 4096);
+        }
+    }
     if (inj) b |= g_inject.buttons.load(std::memory_order_relaxed);
     static const struct { u64 nx; WORD xi; } kMap[] = {
         {HidNpadButton_Up, 0x0001}, {HidNpadButton_Down, 0x0002}, {HidNpadButton_Left, 0x0004},
