@@ -1961,8 +1961,20 @@ void plan_untile(const LswGpuFrame& f, UntilePlan& p) {
         if (d1 > d0 && i > d1) segs.push_back({d0, d1, i});
         else if (d1 == d0 && i == d1) ++i;
     }
-    std::vector<uint64_t> key(n, 0);
-    for (size_t i = 0; i < n; ++i) if (f.draws[i].kind == 0) key[i] = draw_content_key(f, f.draws[i]);
+    // Same content? A walk-time copy (tile_repeat) is its source's record but for viewport, scissor and system constants,
+    // which the key leaves out: equal by construction. Keys (hashes of ~2 KB of constants per draw) only for the rest;
+    // hashing every record cost several ms of a 6,500-record frame (episode 6 level 3, 2026-12-26).
+    static std::vector<uint64_t> key; static std::vector<uint8_t> keyed;
+    key.resize(n); keyed.assign(n, 0);
+    auto key_of = [&](size_t i) {
+        if (!keyed[i]) { key[i] = draw_content_key(f, f.draws[i]); keyed[i] = 1; }
+        return key[i];
+    };
+    auto same_draw = [&](size_t a, size_t b) {
+        const uint32_t ra = f.draws[a].tile_repeat, rb = f.draws[b].tile_repeat;
+        const size_t sa = ra && ra <= n ? ra - 1 : a, sb = rb && rb <= n ? rb - 1 : b;
+        return sa == sb || key_of(sa) == key_of(sb);
+    };
     auto bottom_of = [&](const Seg& s, float& out) {   // the shared viewport bottom of a tile's world draws
         bool have = false;
         for (size_t i = s.d0; i < s.d1; ++i) {
@@ -1988,7 +2000,7 @@ void plan_untile(const LswGpuFrame& f, UntilePlan& p) {
             const size_t l0 = segs[j].d1 - segs[j].d0, l1 = segs[j + 1].d1 - segs[j + 1].d0;
             if (l0 != l1 || l0 < 8) continue;
             size_t first_diff = l0;
-            for (size_t q = 0; q < l0; ++q) if (!is_clear_quad(f.draws[segs[j].d0 + q]) && key[segs[j].d0 + q] != key[segs[j + 1].d0 + q]) { first_diff = q; break; }
+            for (size_t q = 0; q < l0; ++q) if (!is_clear_quad(f.draws[segs[j].d0 + q]) && !same_draw(segs[j].d0 + q, segs[j + 1].d0 + q)) { first_diff = q; break; }
             printf("[GLUNTILE]   segments %zu/%zu: %zu draws, first key difference at %zu\n", j, j + 1, l0, first_diff);
         }
     }
@@ -2008,7 +2020,7 @@ void plan_untile(const LswGpuFrame& f, UntilePlan& p) {
             // skipped anyway (they would wipe the full render target), so they only have to line up.
             for (size_t q = 0; q < len && same; ++q) {
                 const bool c0 = is_clear_quad(f.draws[t0.d0 + q]), ck = is_clear_quad(f.draws[tk.d0 + q]);
-                same = (c0 && ck) || (!c0 && !ck && key[t0.d0 + q] == key[tk.d0 + q]);
+                same = (c0 && ck) || (!c0 && !ck && same_draw(t0.d0 + q, tk.d0 + q));
             }
             float bk;
             if (!same || !bottom_of(tk, bk) || !(bk < b0)) break;

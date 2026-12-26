@@ -1025,6 +1025,29 @@ static void sampleprof_loop(int mode) {
         static const uint64_t dump_ms = [] { const char* e = getenv("LSWTCS_SAMPLEPROF_DUMPMS"); return e ? strtoull(e, nullptr, 10) : 20000ull; }();
         if (GetTickCount64() - t_dump > dump_ms) {
             t_dump = GetTickCount64();
+            // LSWTCS_SAMPLEPROF_LOG=1: each window's samples as [SPROF] lines in the log instead (64-byte buckets, "L" = callers),
+            // so a run over the USB link needs no file pull: switch/tools/sproflog.py turns them into function shares.
+            static const bool to_log = [] { const char* e = getenv("LSWTCS_SAMPLEPROF_LOG"); return e && e[0] == '1'; }();
+            if (to_log) {
+                const uint64_t exe = uint64_t(reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr)));
+                for (int lr = 0; lr < 2; ++lr) {
+                    std::unordered_map<uint64_t, uint32_t> b;
+                    for (auto& kv : lr ? hist_lr : hist) b[((kv.first & 0xFFFFFFFFFFFFull) - exe) >> (lr ? 2 : 6) | (kv.first >> 48 << 48)] += kv.second;
+                    std::vector<std::pair<uint32_t, uint64_t>> v; for (auto& kv : b) v.push_back({kv.second, kv.first});
+                    std::sort(v.begin(), v.end(), [](auto& x, auto& y) { return x.first > y.first; });
+                    printf("[SPROF] %s window %llu samples %llu idle, %zu buckets\n", lr ? "L" : "P", (unsigned long long)samples, (unsigned long long)idle, v.size());
+                    std::string line;
+                    for (size_t i = 0; i < v.size() && i < (lr ? 400u : 1600u); ++i) {
+                        char t[48]; snprintf(t, sizeof t, " %u:%llx:%u", unsigned(v[i].second >> 48), (unsigned long long)((v[i].second & 0xFFFFFFFFFFFFull) << (lr ? 2 : 6)), v[i].first);
+                        line += t;
+                        if (i % 16 == 15) { printf("[SPROF] %s%s\n", lr ? "L" : "P", line.c_str()); line.clear(); }
+                    }
+                    if (!line.empty()) printf("[SPROF] %s%s\n", lr ? "L" : "P", line.c_str());
+                }
+                printf("[SPROF] end\n");
+                hist.clear(); hist_lr.clear(); samples = idle = nohandle = 0;
+                continue;
+            }
             dump(hist, "sampleprof.txt");
             if (!hist_lr.empty()) dump(hist_lr, "sampleprof_lr.txt");   // callers (lr): what calls the IPC / the waits
         }
@@ -4616,7 +4639,13 @@ static bool cp_draw_pass1(CpSplitEv& ev, const uint8_t* inline_idx, uint32_t inl
 // before. Register writes, resolves and the rest of the walk are unchanged.
 static uint64_t g_bin_mask = 0xFFFFFFFFull, g_bin_select = 0xFFFFFFFFull;   // bin predication state (pm4_bin_packet)
 #ifdef __SWITCH__
+struct TileFfOp { uint32_t pos; uint16_t reg, n; uint8_t kind, mask; };   // kind: 0 register write (reg, n), 1 keep, 2 draw, 3 keep + every register must be right; mask: index in ff_masks, 0xFF not predicated
 struct TileIbRec {
+    std::vector<TileFfOp> ops;         // the IB's packets (tile_ff_note), for the short walk of the repeats
+    std::vector<uint64_t> ff_masks;    // the distinct bin masks predicated packets were tested with
+    std::vector<uint32_t> ff_list;     // built per repeat: positions to execute
+    uint64_t ff_mask0 = 0, ff_mask1 = 0;         // bin mask at entry / at the end
+    bool ff_ok = false;
     std::vector<uint32_t> entry;       // register file at tile 0's IB entry, then VS / PS address and size
     std::vector<uint16_t> first_write; // per register: tile 0's draw index at the IB's first write of it (0xFFFF: never)
     std::vector<uint64_t> pkts;        // per draw packet of tile 0, as the walk saw it: initiator and index address
@@ -4674,6 +4703,8 @@ static inline uint32_t tskip_state(uint32_t i) {
 // The hub's main scene IB (41803 dwords, 2 tiles) was rejected ~every frame on COHER_SIZE_HOST alone (2026-12-22).
 // RB_ALPHA_REF 0x210E: lsw_gpu_tile_state patches the copy's alpha_test_reference from this tile's registers.
 static inline bool tskip_per_tile(uint32_t i) { return (i >= 0x2080 && i <= 0x2082) || i == 0x2319 || (i >= 0x0A2F && i <= 0x0A31) || i == 0x210E; }
+static void tile_ff_begin(TileIbRec& r, uint32_t addr, uint32_t len, uint32_t from);
+static int tile_ff_mode();
 // Ring-level IB about to be walked.
 static void tile_skip_begin(uint32_t addr, uint32_t len) {
     g_tskip_capture = g_tskip_repeat = nullptr; g_tskip_fw = nullptr;
@@ -4692,6 +4723,7 @@ static void tile_skip_begin(uint32_t addr, uint32_t len) {
         r.first_write[0x21FC] = 0;               // VGT_DRAW_INITIATOR: set by every draw itself
         g_tskip_fw = r.first_write.data(); g_tskip_pos = 0;
         g_tskip_capture = &r;
+        if (tile_ff_mode()) { r.ff_ok = true; r.ff_mask0 = g_bin_mask; r.ops.reserve(len / 6); }
         return;
     }
     TileIbRec& r = it->second;
@@ -4721,6 +4753,7 @@ static void tile_skip_begin(uint32_t addr, uint32_t len) {
     }
     g_tskip_from = from; g_tskip_pos = 0; g_tskip_broken = false;
     g_tskip_repeat = &r;
+    tile_ff_begin(r, addr, len, from);
     if (cpsplit_on()) cp_ev_tile(3, &r, addr, len); else g_tskip_q = 0;
     ++g_tskip_ibs_repeated;
     g_tskip_trial_hit = true; g_tskip_backoff = 120; g_tskip_armed_until = g_shm_frame + 120;   // an accepted repeat keeps the capture armed
@@ -4734,12 +4767,147 @@ static void tile_skip_check(TileIbRec& r, uint32_t addr, uint32_t len) {
                 addr, len, g_tskip_q, r.draws.size());
 }
 static void tile_skip_end(uint32_t addr, uint32_t len) {
+    if (g_tskip_capture) g_tskip_capture->ff_mask1 = g_bin_mask;
     if (g_tskip_repeat) { if (cpsplit_on()) cp_ev_tile(4, g_tskip_repeat, addr, len); else tile_skip_check(*g_tskip_repeat, addr, len); }
     g_tskip_capture = g_tskip_repeat = nullptr; g_tskip_fw = nullptr;
     static uint64_t n = 0; if ((++n % 20000) == 0)
         dbg_ram("[TILESKIP] IBs repeated %llu, rejected %llu; draws copied %llu; count mismatches %llu; capture armed %s (%llu arm events)\n", (unsigned long long)g_tskip_ibs_repeated,
                 (unsigned long long)g_tskip_ibs_rejected, (unsigned long long)g_tskip_copies, (unsigned long long)g_tskip_mismatch,
                 tskip_armed() ? "yes" : "no", (unsigned long long)g_tskip_arm_events);
+}
+// ── Short walk of a repeat (LSWTCS_TILEFF, default 1) ──────────────────────────────────────────────────────────────────
+// A repeat's draws are copies of tile 0's records, so most of its command stream has no reader: episode 6 level 3 sends
+// three IBs of ~87,000 dwords per tile, > 60,000 of them shader constants the copies never look at, and walking plus
+// journalling them for tiles 1 and 2 was most of the CP thread's frame (2026-12-26). While tile 0 is walked its packets are
+// noted; at the first repeat a backward pass keeps, of the register writes, only those something still reads: a copied
+// draw reads the 0x2000-0x23FF state except blend and index offset (lsw_gpu_tile_state), a resolve or an unusual packet
+// everything, and the end of the IB everything (so the register file ends up exactly as after the full walk). Memory
+// writes, fences, interrupts and resolves are all still executed, in order. The repeat is walked in full up to its first
+// copied draw, then from the list. The list is built for the repeat's own bin select (some packets are for one tile only: its
+// window offset, its clear quads), so the bin mask packets go too. LSWTCS_TILEFF=0: off. =2: full walk, checking the list against it.
+static int tile_ff_mode() { static const int m = [] { const char* e = getenv("LSWTCS_TILEFF"); return e ? atoi(e) : 1; }(); return m; }
+static uint32_t g_ff_start_pos = ~0u, g_ff_start = 0;   // current repeat: IB position where the list takes over, and its index there
+static uint64_t g_ff_used = 0, g_ff_ops_all = 0, g_ff_ops_kept = 0, g_ff_bad = 0;
+static inline bool ff_unread_by_copy(uint32_t reg) { return reg >= 0x4000u || reg == 0x2102u || (reg >= 0x2209u && reg <= 0x220Bu) || reg == 0x2201u; }
+static uint32_t ff_const_base(uint32_t t) { return t == 0 ? 0x4000u : t == 1 ? 0x4800u : t == 2 ? 0x4900u : t == 3 ? 0x4908u : t == 4 ? 0x2000u : 0u; }
+template <typename RD> static void tile_ff_note(TileIbRec& r, uint32_t pos, uint32_t hdr, RD rd) {
+    const uint32_t type = hdr >> 30, n = ((hdr >> 16) & 0x3FFF) + 1;
+    uint32_t mask = 0xFF;
+    auto add = [&](uint32_t kind, uint32_t reg = 0, uint32_t cnt = 0) {
+        if (kind == 0 && (reg < 0x2000u || !cnt || reg + cnt > 0x6004u)) kind = reg + cnt > 0x6004u ? 3 : 1;
+        r.ops.push_back(TileFfOp{pos, uint16_t(reg), uint16_t(cnt), uint8_t(kind), uint8_t(mask)});
+    };
+    if (type == 2) return;
+    if (type == 1) { add(3); return; }
+    if (type == 0) { if (hdr & 0x8000u) add(1); else add(0, hdr & 0x7FFFu, n); return; }
+    const uint32_t op = (hdr >> 8) & 0x7F;
+    if (op == 0x60 || op == 0x61 || op == 0x50) return;                      // bin mask: end value restored
+    if (op == 0x62 || op == 0x63 || op == 0x51) { r.ff_ok = false; return; }   // the select changes inside the IB
+    if (hdr & 1u) {
+        if (op == 0x64) return;                                              // never executed (pm4_bin_packet)
+        for (mask = 0; mask < r.ff_masks.size() && r.ff_masks[mask] != g_bin_mask;) ++mask;
+        if (mask == r.ff_masks.size()) { if (mask >= 64) { r.ff_ok = false; return; } r.ff_masks.push_back(g_bin_mask); }
+    }
+    switch (op) {
+        case 0x10: case 0x46: return;                                        // NOP, EVENT_WRITE: nothing done by the walk
+        case 0x58: case 0x3D: case 0x5A: add(1); return;                     // memory writes
+        case 0x2D: { const uint32_t d = rd(1), b = ff_const_base((d >> 16) & 0xFF); if (b) add(0, b + (d & 0x7FF), n - 1); else add(1); return; }
+        case 0x2F: { if (n < 3) { add(1); return; } const uint32_t d = rd(2), b = ff_const_base((d >> 16) & 0xFF); if (b) add(0, b + (d & 0x7FF), rd(3) & 0xFFF); else add(1); return; }
+        case 0x55: case 0x56: add(0, rd(1) & 0xFFFF, n - 1); return;
+        case 0x27: case 0x2B: add(0, (rd(1) & 3u) ? 0x6002u : 0x6000u, 2); return;
+        case 0x22: case 0x36: { const uint32_t mode = g_xe_regs[0x2208] & 7; add(mode == 4 || mode == 5 ? 2 : 3); return; }
+        case 0x3F: case 0x37: r.ff_ok = false; return;                       // nested IB: not followed
+        default: add(3); return;
+    }
+}
+static const char* tile_ff_build(TileIbRec& r, uint32_t from) {   // null, or why the repeat has to be walked in full
+    bool run[256]; uint32_t draws0 = 0, draws = 0;                      // per mask: executed under this select
+    bool run0[256]; for (uint32_t m = 0; m < 256; ++m) run[m] = run0[m] = true;
+    for (size_t m = 0; m < r.ff_masks.size(); ++m) { run[m] = (r.ff_masks[m] & g_bin_select) != 0; run0[m] = (r.ff_masks[m] & r.bin_select) != 0; }
+    g_ff_start_pos = ~0u;
+    for (const TileFfOp& o : r.ops) if (o.kind == 2) { draws0 += run0[o.mask]; if (run[o.mask] && draws++ == from) g_ff_start_pos = o.pos; }
+    if (draws0 != r.pkts.size()) { g_ff_start_pos = ~0u; return "draws outside the IB's own packets"; }
+    if (draws != draws0) { g_ff_start_pos = ~0u; return "another number of draws"; }
+    static uint8_t need[0x6004 + 64];
+    memset(need, 1, sizeof need);
+    r.ff_list.clear();
+    for (size_t i = r.ops.size(); i-- > 0;) {
+        const TileFfOp& o = r.ops[i];
+        if (!run[o.mask]) continue;
+        switch (o.kind) {
+            case 0:
+                if (!memchr(need + o.reg, 1, o.n)) continue;
+                memset(need + o.reg, 0, o.n);
+                break;
+            case 2: {   // a copied draw: the state registers but those tile_state does not read
+                const uint8_t a = need[0x2102], b = need[0x2201], c = need[0x2209], d = need[0x220A], e = need[0x220B];
+                memset(need + 0x2000, 1, 0x400);
+                need[0x2102] = a; need[0x2201] = b; need[0x2209] = c; need[0x220A] = d; need[0x220B] = e;
+                break;
+            }
+            case 3: memset(need, 1, sizeof need); break;
+            default: break;
+        }
+        r.ff_list.push_back(o.pos);
+        if (o.pos == g_ff_start_pos) break;                             // earlier packets are walked normally
+    }
+    std::reverse(r.ff_list.begin(), r.ff_list.end());
+    return nullptr;
+}
+// An accepted repeat: can the list replace the walk from draw `from` on?
+static void tile_ff_begin(TileIbRec& r, uint32_t addr, uint32_t len, uint32_t from) {
+    g_ff_start_pos = ~0u; g_ff_start = 0;
+    if (!tile_ff_mode() || !r.ff_ok) return;
+    const char* why = r.ff_mask0 != g_bin_mask ? "bin mask at entry" : tile_ff_build(r, from);
+    if (why) {
+        static int nl = 0; if (++nl <= 12) printf("[TILEFF] IB %08X/%u walked in full: %s (mask %llX, select %llX, tile 0 %llX)\n", addr, len, why,
+                                                  (unsigned long long)g_bin_mask, (unsigned long long)g_bin_select, (unsigned long long)r.bin_select);
+        return;
+    }
+    static int nl = 0; if (++nl <= 6) printf("[TILEFF] IB %08X/%u: %zu packets, %zu kept for a repeat, from draw %u of %zu\n", addr, len, r.ops.size(), r.ff_list.size(), from, r.pkts.size());
+}
+// LSWTCS_TILEFF=2: a second register file driven by the list alone, compared with the full walk's at every copied draw,
+// resolve and at the end of the IB.
+static uint32_t* g_ffv = nullptr; static uint32_t g_ffv_i = 0; static bool g_ffv_on = false; static uint32_t g_ffv_ib = 0, g_ffv_len = 0;
+static uint64_t g_ffv_checks = 0;
+static void ffv_apply(uint32_t pos) {
+    const uint32_t a = g_ffv_ib + 0x80000000u; auto rd = [&](uint32_t i) { return ib_read(a, pos + i); };
+    const uint32_t hdr = rd(0), type = hdr >> 30, n = ((hdr >> 16) & 0x3FFF) + 1, op = (hdr >> 8) & 0x7F;
+    auto put = [&](uint32_t reg, uint32_t v) { if (reg < 0x6004u) g_ffv[reg] = v; };
+    if (type == 0) { for (uint32_t i = 0; i < n; ++i) put((hdr & 0x8000u) ? (hdr & 0x7FFFu) : (hdr & 0x7FFFu) + i, rd(1 + i)); return; }
+    if (type != 3) return;
+    if (op == 0x2D) { const uint32_t d = rd(1), b = ff_const_base((d >> 16) & 0xFF); if (b) for (uint32_t i = 0; i + 1 < n; ++i) put(b + (d & 0x7FF) + i, rd(2 + i)); }
+    else if (op == 0x2F) { const uint32_t d = rd(2), b = ff_const_base((d >> 16) & 0xFF), src = (rd(1) & 0x3FFFFFFFu) + 0x80000000u; if (b && src < 0xA0000000u) for (uint32_t i = 0; i < (rd(3) & 0xFFF); ++i) put(b + (d & 0x7FF) + i, ib_read(src, i)); }
+    else if (op == 0x55 || op == 0x56) { for (uint32_t i = 0; i + 1 < n; ++i) put((rd(1) & 0xFFFF) + i, rd(2 + i)); }
+    else if (op == 0x27) { const uint32_t k = (rd(1) & 3u) ? 0x6002u : 0x6000u; put(k, (rd(1) & ~0xFu) + 0x80000000u); put(k + 1, rd(2) & 0xFFFF); }
+    else if (op == 0x2B) { const uint32_t k = (rd(1) & 3u) ? 0x6002u : 0x6000u; put(k, a + (pos + 3) * 4); put(k + 1, rd(2) & 0xFFFF); }
+}
+// The full walk is about to execute the packet at `pos` (or has reached the end: ~0).
+static void ffv_step(uint32_t pos) {
+    TileIbRec& r = *g_tskip_repeat;
+    if (!g_ffv_on) {
+        if (pos != g_ff_start_pos) return;
+        if (!g_ffv) g_ffv = new uint32_t[kTskipRegs];
+        for (uint32_t i = 0; i < kTskipRegs; ++i) g_ffv[i] = tskip_state(i);
+        g_ffv_i = g_ff_start; g_ffv_on = true;
+    }
+    if (pos != ~0u && (g_ffv_i >= r.ff_list.size() || r.ff_list[g_ffv_i] != pos)) return;   // a packet the list leaves out
+    int kind = 1; if (pos == ~0u) kind = 3; else {
+        auto it = std::lower_bound(r.ops.begin(), r.ops.end(), pos, [](const TileFfOp& o, uint32_t p) { return o.pos < p; });
+        kind = it->kind;
+    }
+    if (kind >= 2) {
+        ++g_ffv_checks;
+        for (uint32_t i = kind == 3 ? 0 : 0x2000; i < (kind == 3 ? kTskipRegs : 0x2400u); ++i) {
+            if (i == 0x21FC || i == 0x21F9 || (kind == 2 && ff_unread_by_copy(i))) continue;   // set by the draw / event itself
+            if (i >= 0x578 && i < 0x580) continue;
+            if (g_ffv[i] == tskip_state(i)) continue;
+            if (++g_ff_bad <= 20) printf("[TILEFF] CHECK FAILED IB %08X pos %d kind %d: reg 0x%04X list %08X walk %08X\n", g_ffv_ib, int(pos), kind, i, g_ffv[i], tskip_state(i));
+            break;
+        }
+    }
+    if (pos != ~0u) { ffv_apply(pos); ++g_ffv_i; }
+    else if (g_ffv_i != r.ff_list.size() && ++g_ff_bad <= 20) printf("[TILEFF] CHECK FAILED IB %08X: %u of %zu list packets met\n", g_ffv_ib, g_ffv_i, r.ff_list.size());
 }
 // The walk, at every draw packet of a tiled IB: 0 = not in one, 1 = first run, 2 = repeat to copy, 3 = repeat to record normally.
 static int tile_skip_draw(uint32_t initiator, uint32_t dma_base) {
@@ -4808,6 +4976,9 @@ static bool gpu_record_draw(uint32_t initiator, uint32_t dma_base, uint32_t dma_
         rec = cp_draw_pass1(ev, inline_idx, inline_words);
 #endif
         ev.rec1 = rec ? 1 : 0;
+#ifdef __SWITCH__
+        if (ev.tskip == 1 && !rec) g_tskip_capture->ff_ok = false;   // refused draws take the CPU path, which reads the constants
+#endif
         if (rec || ev.tskip) {
             ev.jend = uint32_t(g_jr.size()); g_ev.push_back(ev); ++g_cp_walk_draws; fw_check();
             if (!t_cp_thread) cp_pass2_run(2);
@@ -4824,6 +4995,7 @@ static bool gpu_record_draw(uint32_t initiator, uint32_t dma_base, uint32_t dma_
         rec = gpu_record_draw_impl(initiator, dma_base, dma_size, inline_idx, inline_words, edram_mode, nullptr);
         if (tskip == 1) tile_skip_note(*g_tskip_capture, rec, before);
         else if (tskip == 3) ++g_tskip_q;
+        if (tskip == 1 && !rec) g_tskip_capture->ff_ok = false;
     }
 #else
     bool rec = gpu_record_draw_impl(initiator, dma_base, dma_size, inline_idx, inline_words, edram_mode, nullptr);
@@ -4984,7 +5156,7 @@ static void cp_pass2_run(int mode) {
     g_p2_ns += gp_now() - t0; g_p2_events += n;
 #ifdef __SWITCH__
     {   // [CPSTAT] every 300 swaps: the CP thread's two passes, and what the tile skipping saved
-        static uint64_t ns = 0, sw0 = 0, walk0 = 0, copies0 = 0, plain0 = 0, rep0 = 0, rej0 = 0, mis0 = 0, draws0 = 0;
+        static uint64_t ns = 0, sw0 = 0, walk0 = 0, copies0 = 0, plain0 = 0, rep0 = 0, rej0 = 0, mis0 = 0, draws0 = 0, ff0 = 0, ffk0 = 0, ffa0 = 0;
         ns += gp_now() - t0;
         static uint64_t swaps = 0, last = 0;
         if (g_p2_swaps < last) last = 0;   // the counter below restarts every 1200 swaps
@@ -4992,10 +5164,12 @@ static void cp_pass2_run(int mode) {
         if (swaps - sw0 >= 300) {
             const double k = double(swaps - sw0);
             printf("[CPSTAT] per frame: walk %.1f ms + record %.1f ms | %.0f draws, %.0f of them tile copies, %.0f repeats recorded normally | "
-                   "repeated IBs %.1f, rejected %.1f, count mismatches %llu\n",
+                   "repeated IBs %.1f, rejected %.1f, count mismatches %llu | short walks %.1f (%.0f of %.0f packets), checks %llu, failed %llu\n",
                    (g_gpuprof[GP_WALK] - walk0) / 1e6 / k, ns / 1e6 / k, (g_gpuprof[GP_DRAWS] - draws0) / k, (g_tskip_copies - copies0) / k,
                    (g_tskip_plain - plain0) / k, (g_tskip_ibs_repeated - rep0) / k, (g_tskip_ibs_rejected - rej0) / k,
-                   (unsigned long long)(g_tskip_mismatch - mis0));
+                   (unsigned long long)(g_tskip_mismatch - mis0), (g_ff_used - ff0) / k, (g_ff_ops_kept - ffk0) / k, (g_ff_ops_all - ffa0) / k,
+                   (unsigned long long)g_ffv_checks, (unsigned long long)g_ff_bad);
+            ff0 = g_ff_used; ffk0 = g_ff_ops_kept; ffa0 = g_ff_ops_all;
             ns = 0; sw0 = swaps; walk0 = g_gpuprof[GP_WALK]; copies0 = g_tskip_copies; plain0 = g_tskip_plain; draws0 = g_gpuprof[GP_DRAWS];
             rep0 = g_tskip_ibs_repeated; rej0 = g_tskip_ibs_rejected; mis0 = g_tskip_mismatch;
         }
@@ -5573,9 +5747,33 @@ static void pm4_extract_ib(uint32_t phys_addr, uint32_t dword_count, int depth) 
         return ib_host ? __builtin_bswap32(ib_host[off]) : ib_read(guest_base, off);
     };
     uint32_t pos = 0;
+#ifdef __SWITCH__
+    // Tile 0 of a tiled IB: note the packets. A repeat: from its first copied draw on, only the listed ones (tile_ff_note).
+    TileIbRec* const ff_cap = depth == 0 && g_tskip_capture && g_tskip_capture->ff_ok ? g_tskip_capture : nullptr;
+    TileIbRec* const ff_rep = depth == 0 && g_tskip_repeat && g_ff_start_pos != ~0u ? g_tskip_repeat : nullptr;
+    const bool ff_check = ff_rep && tile_ff_mode() == 2;
+    if (ff_check) { g_ffv_on = false; g_ffv_ib = phys_addr; g_ffv_len = dword_count; }
+    bool ff = false; uint32_t ff_i = 0;
+#else
+    constexpr bool ff = false;
+#endif
     while (pos < dword_count) {
+#ifdef __SWITCH__
+        if (ff) {
+            if (ff_i >= ff_rep->ff_list.size()) break;
+            pos = ff_rep->ff_list[ff_i++];
+        } else if (ff_rep && !ff_check && pos == g_ff_start_pos && !g_tskip_broken && g_tskip_pos == g_tskip_from) {
+            ff = true; ff_i = g_ff_start; ++g_ff_used;
+            g_ff_ops_all += ff_rep->ops.size(); g_ff_ops_kept += ff_rep->ff_list.size();
+            continue;
+        }
+        if (ff_check) ffv_step(pos);
+#endif
         uint32_t hdr  = ib_rd(pos);
         uint32_t type = hdr >> 30;
+#ifdef __SWITCH__
+        if (ff_cap) tile_ff_note(*ff_cap, pos, hdr, [&](uint32_t i) { return ib_rd(pos + i); });
+#endif
         if (g_pktwin > 0 && type != 2) {
             --g_pktwin;
             char b[256];
@@ -5627,7 +5825,7 @@ static void pm4_extract_ib(uint32_t phys_addr, uint32_t dword_count, int depth) 
             uint32_t op    = (hdr >> 8) & 0x7F;
             uint32_t total = 1 + body;
             if (pos + total > dword_count) break;
-            if (pm4_bin_packet(hdr, op, body, [&](uint32_t i) { return ib_rd(pos + i); })) { pos += total; continue; }
+            if (!ff && pm4_bin_packet(hdr, op, body, [&](uint32_t i) { return ib_rd(pos + i); })) { pos += total; continue; }
             if (op == 0x64 && body >= 1 && ib_rd(pos + 1) == 0x53574150u) geom_swap_packet(ib_rd(pos + 2));
             if (op == 0x54 && body >= 1) {   // INTERRUPT inside a draw IB
                 // LSWTCS_IBINT: 0 = never fire (default), 1 = fire all (hangs the title load),
@@ -6055,6 +6253,10 @@ static void pm4_extract_ib(uint32_t phys_addr, uint32_t dword_count, int depth) 
         }
         pos++;
     }
+#ifdef __SWITCH__
+    if (ff) g_bin_mask = ff_rep->ff_mask1;
+    if (ff_check && g_ffv_on) ffv_step(~0u);
+#endif
 }
 
 // Dump the captured RB render-state once we've seen some draws (recon).
