@@ -348,8 +348,7 @@ int prog_save_mode() {
 }
 
 // First-needed list (LSWTCS_GLPROGFIRST, default on): the content keys in the order the game first drew with them (title,
-// then hub), rewritten once a session. The next boot queues those programs first and starts the workers before it reads the
-// other ~1400 sources; the queue used to follow the folder's order, so the hub was entered with ~24 of its programs still
+// then hub), rewritten once a session. The next boot queues those programs first; the queue used to follow the folder's order, so the hub was entered with ~24 of its programs still
 // behind 340 others and came in object by object (2026-12-26). It holds keys only: every program is still built each boot.
 #define LSW_PROGFIRST_FILE "glprogs_first.txt"
 constexpr size_t kFirstMax = 256;
@@ -867,8 +866,6 @@ void program_cache_init() {
                 ++first;
             }
         }
-    for (int i = 0; i < g_num_workers; ++i) std::thread(compile_worker_main, i).detach();   // they start on the first-needed ones
-    g_prog_cv.notify_all();
     if (g_num_workers > 0 && prog_list_on())
         if (DIR* d = opendir(LSW_PROGLIST_DIR)) {
             while (dirent* de = readdir(d)) {
@@ -884,13 +881,16 @@ void program_cache_init() {
                 if (g_prog_entries.count(ckey)) continue;
                 g_prog_entries[ckey] = ProgEntry{};
                 g_prog_queue.emplace_back(ckey, std::move(s));
-                g_prog_cv.notify_one();
                 ++queued;
             }
             closedir(d);
         }
     queued += first;
     g_prog_boot_queued = queued;
+    // Only now: with the workers running, reading the ~1400 sources took 60 s instead of 6 (console 2026-12-26), all of it
+    // before the first picture.
+    for (int i = 0; i < g_num_workers; ++i) std::thread(compile_worker_main, i).detach();
+    g_prog_cv.notify_all();
     printf("[GLPROG] %d compile workers; %u saved programs queued for background compile, %u of them first; binary cache %s (%d formats)\n",
            g_num_workers, queued, first, g_binary_cache_on ? "ON" : "off", formats);
     fflush(stdout);

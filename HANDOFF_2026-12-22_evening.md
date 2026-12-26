@@ -324,7 +324,7 @@ The console was unattended, idling in a level (~720-950 draws a replay in the la
 at 16,000 draws in one frame or a 64 MB journal (doubling after each report, 12 reports at most) it prints the ring position,
 write pointer, IBs since the SWAP grouped by address, and the last 40 IBs / SWAPs. Logging only: the crash is NOT fixed.
 
-### 2l. Slow title, hub drawn piece by piece: ordering, scene hold, finished-shader store (2026-12-26, NOT on the console yet)
+### 2l. Slow title, hub drawn piece by piece: ordering, scene hold, finished-shader store (2026-12-26)
 
 - Cause of the piece-by-piece hub: `LSWTCS_GLWAITMS=40` (since 316277d, 12-22) sends frames out without the draws whose
   program is not built; the hub was entered with ~24 of its programs behind ~340 others. The boot queue followed folder order.
@@ -347,3 +347,18 @@ per read; ~2 MB for ~250 shaders; title frame 1741 pixel-identical on / off; hub
 partial frames on the second run. NOT tested: the scene hold (never triggered), anything on the console (SD read speed,
 title fps), NVCACHE over a level.
 Next: after the memory test, one run with NVCACHE=0, then =1 twice (the first fills the file).
+
+**2l console results (2026-12-26 00:53-00:58, stock launch to title, 1411 programs):**
+
+| run | queue empty after | fps while building |
+|---|---|---|
+| framewatch build (no store) | ~70 s | 7-17 |
+| store on, empty file (fills it) | ~60 s | 31-51 |
+| store on, filled (1283 shaders, 11.6 MB) | 10-15 s, first picture included | 41 in the last 5 s of it, then 60 |
+
+- Code generation was ~111 s of worker time per boot (~40 ms per shader); a read takes ~1.1 ms. 2725 reads, 1 slower than
+  generating, 0 bad. The first store run was already faster: about half the shaders are generated twice in one boot.
+- First version started the workers before the sources were read: 60 s of black screen (the reads crawled). Fixed in
+  `lswtcs_shaderstore2` (CRC 8D12F8C2) = on the SD as lswtcs.nro, with `LSWTCS_NVCACHE=1` in env.txt.
+- The framewatch memory test was stopped at ~33 min on the user's request (2399 MB flat, no reports); it restarts on this build.
+- Still open: hub entry on the console, the scene hold, program 1FA9C7B4356C9ADB (saved without a pixel shader main).
