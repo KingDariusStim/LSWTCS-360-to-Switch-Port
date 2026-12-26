@@ -193,8 +193,12 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
 const LswGlShader* get_glsl(SpirvShader& shader, uint64_t modification, LswGlStage stage) {
   Bridge& b = bridge();
   const uint64_t key = shader.ucode_data_hash() ^ (modification * 0x9E3779B97F4A7C15ull);
+  // Small direct-mapped memo before the hash table (entries are never removed from b.gl).
+  static struct { uint64_t key = 0; const LswGlShader* sh = nullptr; } memo[256];
+  auto& mm = memo[(key * 0x9E3779B97F4A7C15ull) >> 56];
+  if (mm.sh && mm.key == key) return mm.sh;
   auto it = b.gl.find(key);
-  if (it != b.gl.end()) return it->second.get();
+  if (it != b.gl.end()) { mm.key = key; mm.sh = it->second.get(); return it->second.get(); }
   std::unique_ptr<LswGlShader> out;
   const bool dump = ucode_dump_on();
   if (dump) ucode_dump(shader, modification, stage);

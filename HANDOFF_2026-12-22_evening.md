@@ -473,3 +473,11 @@ Profile through the log, no `get`: `LSWTCS_SAMPLEPROF=1 LSWTCS_SAMPLEPROF_LOG=1`
   19.8-19.9 (-0.4). But the FRAME only goes from ~23.2 to ~22.2 ms (43 -> 45 fps): the GPU's idle gap grows from 2.8 to 4.9 ms, so something
   before the GPU is close behind. Likely the CP thread (walk 12.6 + record 7.8 = 20.4 ms; 4,218 of 6,484 draws are tile copies), not proven.
   Zero-copy resolves alone are therefore worth ~2 fps at most here; they pay fully only once the CPU side is shorter. 0 damaged, no crash.
+- **CP thread, round 1 (12-26 14:30, `builds_keep/lswtcs_cpa`, on the SD)**: same drawing, cheaper bookkeeping: the repeat list keeps its "still read"
+  marks as bits (was bytes, ~10 % of the thread); register journal in a plain buffer (was vector push_back + insert); block copies for
+  SET_CONSTANT / LOAD_ALU_CONSTANT / SET_CONSTANT2 and no per-register hooks once a register was logged; a resolved shader is kept until
+  the next IM_LOAD (was a full compare at every draw); memo before the GLSL hash table. Console, Ep 6 L3, stock clocks: walk 12.7 -> 10.5,
+  record 8.3 -> 7.8 ms, 43.0 -> 44.4 fps; GPU idle gap 2.9 -> 2.0 ms. All copies left out: 46.8 fps (was 45.0), i.e. zero-copy is now
+  worth ~2.4 fps. Then GPU 17.2, CP 18.4, replay 17.1 ms but the frame is 21.3: none of them alone explains it, NOT yet understood
+  (guest thread, or stages waiting for each other). Emulator: `TILEFF=2` 1.22 M checks, 0 failed; pictures right. Console: 0 damaged.
+  Hot lines of the CP thread: sum the [SPROF] PCs of thread 10 and run addr2line on them (it is the only way to see which memcpy).

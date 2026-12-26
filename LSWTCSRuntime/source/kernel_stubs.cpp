@@ -3377,6 +3377,15 @@ static inline void regset_note(uint32_t reg, uint32_t val) {
     }
 }
 
+// Does regset_note / pm4_reg_side_effect have anything to do for a register of this block? (Once every register of the
+// block has been logged, no: the per-register loop was 3 % of the CP thread in a heavy level.)
+static inline bool regs_need_hooks(uint32_t reg, uint32_t n) {
+    const uint32_t end = reg + n;
+    if (reg < 0x580 && end > 0x578) return true;
+    if (reg < 0x4806 && end > 0x4800 && g_imlog_left_fwd() > 0) return true;
+    for (uint32_t r = std::max(reg, 0x2000u), e = std::min(end, 0x2400u); r < e; ++r) if (!g_regset_seen[r - 0x2000]) return true;
+    return false;
+}
 // Latest resolve target captured from a copy/resolve-mode draw, consumed by VdSwap
 // to emulate the EDRAM→framebuffer resolve (currently: clear-color fill only).
 static std::atomic<uint32_t> g_resolve_dest{0};    // guest phys of resolve destination
@@ -3415,7 +3424,34 @@ static bool cpsplit_on() {
     if (on < 0) { const char* e = getenv("LSWTCS_CPSPLIT"); on = (e && e[0] == '1' && lsw_gpu_split_capable()) ? 1 : 0; }
     return on > 0;
 }
-static std::vector<uint32_t> g_jr;        // register-write journal: header reg | n << 16, then the n values
+// Register-write journal: header reg | n << 16, then the n values. A plain buffer instead of std::vector: ~16k appends a
+// frame in a heavy level went through push_back + insert (episode 6 level 3, 2026-12-26: 5 % of the CP thread + its memcpy calls).
+struct JrnBuf {
+    uint32_t* d = nullptr; size_t n = 0, cap = 0;
+    size_t size() const { return n; }
+    size_t capacity() const { return cap; }
+    uint32_t& operator[](size_t i) { return d[i]; }
+    void set_capacity(size_t c) {   // keeps the content; c >= n
+        uint32_t* p = static_cast<uint32_t*>(malloc(c * 4));
+        if (!p) { printf("[CPSPLIT] no memory for a %zu KB register journal\n", c * 4 / 1024); fflush(stdout); throw std::bad_alloc(); }
+        if (n) memcpy(p, d, n * 4);
+        free(d); d = p; cap = c;
+    }
+    uint32_t* grow(size_t k) {      // k more dwords, uninitialised
+        if (__builtin_expect(n + k > cap, 0)) set_capacity(std::max<size_t>(cap * 2, std::max<size_t>(n + k, 1u << 16)));
+        uint32_t* p = d + n; n += k; return p;
+    }
+    void drop_front(size_t k) { if (k) { memmove(d, d + k, (n - k) * 4); n -= k; } }
+};
+static JrnBuf g_jr;
+// n register values; the runs are mostly 4-40 dwords, so no call.
+static inline void reg_copy(uint32_t* dst, const uint32_t* src, uint32_t n) {
+    uint32_t i = 0;
+#ifdef __SWITCH__
+    for (; i + 4 <= n; i += 4) vst1q_u32(dst + i, vld1q_u32(src + i));
+#endif
+    for (; i < n; ++i) dst[i] = src[i];
+}
 static size_t g_jr_head = 0;              // replayed up to here
 // Tile skipping: while the walk captures a tiled IB, the draw index at which it first writes each register (tile_skip_begin).
 static uint16_t* g_tskip_fw = nullptr; static uint32_t g_tskip_pos = 0;   // 0xFFFF = not written; draw packets of this IB so far
@@ -3441,15 +3477,19 @@ static inline void jrn(uint32_t reg, uint32_t n) {
     if (!cpsplit_on() || reg >= 0x6000u) return;
     if (reg + n > 0x6000u) n = 0x6000u - reg;
     if (!n) return;
-    g_jr.push_back(reg | (n << 16));
-    g_jr.insert(g_jr.end(), g_xe_regs + reg, g_xe_regs + reg + n);
+    uint32_t* p = g_jr.grow(n + 1);
+    p[0] = reg | (n << 16);
+    reg_copy(p + 1, g_xe_regs + reg, n);
 }
-static inline void jrn1(uint32_t reg) { if (reg < 0x6000u) tskip_wrote(reg, 1); if (cpsplit_on() && reg < 0x6000u) { g_jr.push_back(reg | (1u << 16)); g_jr.push_back(g_xe_regs[reg]); } }
+static inline void jrn1(uint32_t reg) { if (reg < 0x6000u) tskip_wrote(reg, 1); if (cpsplit_on() && reg < 0x6000u) { uint32_t* p = g_jr.grow(2); p[0] = reg | (1u << 16); p[1] = g_xe_regs[reg]; } }
+static uint32_t g_im_gen[2] = {1, 1};         // microcode loads so far (VS, PS): cp_draw_pass1 keeps the resolved shader until the next
 static inline void jrn_shader(int pixel) {   // pseudo registers 0x6000 (VS) / 0x6002 (PS): microcode address, size
+    ++g_im_gen[pixel ? 1 : 0];
     tskip_wrote(0x6000u + (pixel ? 2u : 0u), 2);
     if (!cpsplit_on()) return;
-    g_jr.push_back((0x6000u + (pixel ? 2u : 0u)) | (2u << 16));
-    g_jr.push_back(pixel ? g_ps_addr : g_vs_addr); g_jr.push_back(pixel ? g_ps_size : g_vs_size);
+    uint32_t* p = g_jr.grow(3);
+    p[0] = (0x6000u + (pixel ? 2u : 0u)) | (2u << 16);
+    p[1] = pixel ? g_ps_addr : g_vs_addr; p[2] = pixel ? g_ps_size : g_vs_size;
 }
 struct TileIbRec;
 struct CpSplitEv {
@@ -4863,29 +4903,37 @@ static const char* tile_ff_build(TileIbRec& r, uint32_t from) {   // null, or wh
     uint64_t bits = 0; for (size_t m = 0; m < r.ff_masks.size(); ++m) bits |= uint64_t(run[m]) << m;
     if (r.ff_from == from && r.ff_run == bits) return nullptr;             // the same packets as for the previous repeat
     r.ff_from = from; r.ff_run = bits;
-    static uint8_t need[0x6004 + 64];
-    memset(need, 1, sizeof need);
+    // One bit per register. (As bytes, a copied draw set 1 KB and a full reset 24 KB: the list was 10 % of the CP thread.)
+    static uint64_t need[(0x6004 + 63) / 64 + 1];
+    memset(need, 0xFF, sizeof need);
+    // Any bit of [reg, reg + n) set? Clears them.
+    auto take = [&](uint32_t reg, uint32_t n) {
+        uint32_t w = reg >> 6, b = reg & 63; uint64_t any = 0;
+        while (n) {
+            const uint32_t k = std::min(64u - b, n);
+            const uint64_t m = (k == 64 ? ~0ull : ((1ull << k) - 1)) << b;
+            any |= need[w] & m; need[w] &= ~m;
+            n -= k; b = 0; ++w;
+        }
+        return any != 0;
+    };
+    // State a copied draw reads: 0x2000-0x23FF but for the registers ff_unread_by_copy names (they keep their bit).
+    constexpr uint32_t kSt = 0x2000u >> 6, kW1 = (0x2102u >> 6) - kSt, kW2 = (0x2200u >> 6) - kSt;
+    constexpr uint64_t kKeep1 = 1ull << (0x2102u & 63), kKeep2 = (1ull << (0x2201u & 63)) | (7ull << (0x2209u & 63));
+    static_assert((0x220Bu >> 6) == (0x2200u >> 6), "0x2201 and 0x2209-0x220B in one word");
     r.ff_list.clear();
     for (size_t i = r.ops.size(); i-- > 0;) {
         const TileFfOp& o = r.ops[i];
         if (!run[o.mask]) continue;
         switch (o.kind) {
             case 0:
-                {   // any register of the range still needed? (mostly 4-40 registers: no call)
-                    const uint8_t* q = need + o.reg; uint32_t left = o.n; uint64_t any = 0, w;
-                    for (; left >= 8; left -= 8, q += 8) { memcpy(&w, q, 8); any |= w; }
-                    for (; left; --left) any |= *q++;
-                    if (!any) continue;
-                }
-                memset(need + o.reg, 0, o.n);
+                if (!take(o.reg, o.n)) continue;
                 break;
             case 2: {   // a copied draw: the state registers but those tile_state does not read
-                const uint8_t a = need[0x2102], b = need[0x2201], c = need[0x2209], d = need[0x220A], e = need[0x220B];
-                memset(need + 0x2000, 1, 0x400);
-                need[0x2102] = a; need[0x2201] = b; need[0x2209] = c; need[0x220A] = d; need[0x220B] = e;
+                for (uint32_t w = 0; w < 16; ++w) need[kSt + w] |= w == kW1 ? ~kKeep1 : w == kW2 ? ~kKeep2 : ~0ull;
                 break;
             }
-            case 3: memset(need, 1, sizeof need); break;
+            case 3: memset(need, 0xFF, sizeof need); break;
             default: break;
         }
         r.ff_list.push_back(o.pos);
@@ -5099,7 +5147,7 @@ static void cp_pass2_journal(uint32_t jend) {
             if (reg == 0x6000u) { g_vs_addr = g_jr[g_jr_head]; g_vs_size = g_jr[g_jr_head + 1]; g_cb_dirty |= 16u; }
             else                { g_ps_addr = g_jr[g_jr_head]; g_ps_size = g_jr[g_jr_head + 1]; g_cb_dirty |= 32u; }
         } else {
-            memcpy(&g_xe_regs[reg], &g_jr[g_jr_head], size_t(n) * 4);
+            reg_copy(&g_xe_regs[reg], &g_jr[g_jr_head], n);
             cb_mark_range(reg, n);
         }
         g_jr_head += n;
@@ -5179,14 +5227,13 @@ static void cp_pass2_run(int mode) {
         if (g_jr.capacity() > (1u << 20) && g_jr.capacity() > 4 * g_jr.size() + (1u << 18)) {
             static int shown = 0;
             const size_t before = g_jr.capacity();
-            std::vector<uint32_t> t; t.reserve(std::max<size_t>(2 * g_jr.size(), 1u << 16)); t.assign(g_jr.begin(), g_jr.end());
-            g_jr.swap(t);
+            g_jr.set_capacity(std::max<size_t>(2 * g_jr.size(), 1u << 16));
             if (shown++ < 8) printf("[CPSPLIT] register journal shrunk %zu KB -> %zu KB (%zu KB live)\n", before * 4 / 1024, g_jr.capacity() * 4 / 1024, g_jr.size() * 4 / 1024);
         }
     };
     if (g_ev_head >= g_ev.size()) {   // drained: the journal keeps what was written after the last event
         g_ev.clear(); g_ev_head = 0; g_side.clear();
-        g_jr.erase(g_jr.begin(), g_jr.begin() + std::min(g_jr_head, g_jr.size())); g_jr_head = 0;
+        g_jr.drop_front(std::min(g_jr_head, g_jr.size())); g_jr_head = 0;
         shrink_jr();
     } else if (g_ev_head && (g_jr_head > (1u << 20) || g_ev_head > 4096)) {
         // Not drained, and it may stay that way for seconds in a level (two frames in flight keep the queue non-empty):
@@ -5200,7 +5247,7 @@ static void cp_pass2_run(int mode) {
             e.jend = e.jend > jcut ? uint32_t(e.jend - jcut) : 0u;
             if (e.side_len) e.side_off -= uint32_t(scut);
         }
-        g_jr.erase(g_jr.begin(), g_jr.begin() + jcut); g_jr_head -= jcut;
+        g_jr.drop_front(jcut); g_jr_head -= jcut;
         g_side.erase(g_side.begin(), g_side.begin() + scut);
         g_ev.erase(g_ev.begin(), g_ev.begin() + g_ev_head); g_ev_head = 0;
         static int shown = 0;
@@ -5293,13 +5340,23 @@ static bool cp_draw_pass1(CpSplitEv& ev, const uint8_t* inline_idx, uint32_t inl
     if (!draw_admit(ev.initiator, topo, gs_type, fan)) return false;
     g_xe_regs[0x21FC] = ev.initiator;   // VGT_DRAW_INITIATOR, as the record sets it (tile-skip register comparisons)
     const uint64_t ts0 = gp_now();
-    ev.vs = lsw_gpu_resolve_shader(0, reinterpret_cast<const uint32_t*>(lsw_host(g_vs_addr)), g_vs_size);
+    // The hardware reads the microcode when IM_LOAD executes, not at the draw: the resolved shader stays until the next load
+    // (the compare against guest memory at every draw was ~3 % of the CP thread).
+    static struct { uint32_t gen = 0, addr = 0, size = 0; void* sh = nullptr; } keep[2];
+    auto resolve = [&](int px, uint32_t addr, uint32_t size) {
+        auto& k = keep[px];
+        if (k.sh && k.gen == g_im_gen[px] && k.addr == addr && k.size == size) return k.sh;
+        k.sh = lsw_gpu_resolve_shader(px, reinterpret_cast<const uint32_t*>(lsw_host(addr)), size);
+        k.gen = g_im_gen[px]; k.addr = addr; k.size = size;
+        return k.sh;
+    };
+    ev.vs = resolve(0, g_vs_addr, g_vs_size);
     if (!ev.vs) {
         static int nfail = 0; if (++nfail <= 10) dbg_ram("[GPUDRAW] pass 1: VS 0x%08X/%u not translatable\n", g_vs_addr, g_vs_size);
         return false;
     }
     const bool ps_ok = g_ps_addr >= 0x80000000u && g_ps_addr < 0xA0000000u && g_ps_size && g_ps_size < 0x4000;
-    ev.ps = ps_ok ? lsw_gpu_resolve_shader(1, reinterpret_cast<const uint32_t*>(lsw_host(g_ps_addr)), g_ps_size) : nullptr;
+    ev.ps = ps_ok ? resolve(1, g_ps_addr, g_ps_size) : nullptr;
     LswGpuFrame& f = *g_cp_walk;
     const uint64_t t0 = gp_now();
     g_gpuprof[GP_P1_SHADERS] += t0 - ts0;
@@ -5867,7 +5924,7 @@ static void pm4_extract_ib(uint32_t phys_addr, uint32_t dword_count, int depth) 
                         regset_note(r, g_xe_regs[r]); pm4_reg_side_effect(r, g_xe_regs[r]);
                     }
                 };
-                hooks(0x578, 0x580); hooks(0x2000, 0x2400); hooks(0x4800, 0x4806);
+                if (regs_need_hooks(reg, n)) { hooks(0x578, 0x580); hooks(0x2000, 0x2400); hooks(0x4800, 0x4806); }
             } else
             for (uint32_t i = 0; i < cnt && pos + 1 + i < dword_count; i++) {
                 uint32_t r = one_reg ? reg : reg + i;
@@ -6005,7 +6062,9 @@ static void pm4_extract_ib(uint32_t phys_addr, uint32_t dword_count, int depth) 
                 uint32_t base  = (ctype==0)?0x4000 : (ctype==1)?0x4800 :
                                  (ctype==2)?0x4900 : (ctype==3)?0x4908 : (ctype==4)?0x2000 : 0;
                 if (base) cb_mark_range(base + coff, body - 1);
-                if (base) for (uint32_t i = 0; i < body - 1 && pos + 2 + i < dword_count; i++)
+                if (base && ib_host && !g_cw_on && base + coff + body - 1 <= 0x6000 && !regs_need_hooks(base + coff, body - 1))
+                    bswap_copy(g_xe_regs + base + coff, ib_host + pos + 2, body - 1);   // body fits the IB (checked above)
+                else if (base) for (uint32_t i = 0; i < body - 1 && pos + 2 + i < dword_count; i++)
                     if (base + coff + i < 0x6000) { uint32_t v = ib_rd(pos + 2 + i); g_xe_regs[base + coff + i] = v; regset_note(base + coff + i, v);
                         cw_note(base + coff + i, 0x2D, 0, coff, body - 1, pos); }
                 if (base) jrn(base + coff, body - 1);
@@ -6024,6 +6083,11 @@ static void pm4_extract_ib(uint32_t phys_addr, uint32_t dword_count, int depth) 
                                      (ctype == 3) ? 0x4908u : (ctype == 4) ? 0x2000u : 0u;
                     uint32_t src = addr + 0x80000000u;
                     if (rbase && src >= 0x80000000u && src < 0xA0000000u) {
+                        if (size && !g_cw_on && rbase + index + size <= 0x6000 && uint64_t(src) + size * 4ull <= 0xA0000000ull &&
+                            !(src & 3) && !regs_need_hooks(rbase + index, size)) {
+                            bswap_copy(g_xe_regs + rbase + index, reinterpret_cast<const uint32_t*>(lsw_host(src)), size);
+                            cb_mark_range(rbase + index, size);
+                        } else
                         for (uint32_t i = 0; i < size; ++i) {
                             uint32_t r = rbase + index + i;
                             if (r >= 0x6000) break;
@@ -6047,6 +6111,10 @@ static void pm4_extract_ib(uint32_t phys_addr, uint32_t dword_count, int depth) 
                 }
             } else if ((op == 0x55 || op == 0x56) && body >= 2) {   // SET_CONSTANT2 / SET_SHADER_CONSTANTS
                 uint32_t index = ib_rd(pos + 1) & 0xFFFFu;   // absolute register index
+                if (ib_host && !g_cw_on && index + body - 1 <= 0x6000 && !regs_need_hooks(index, body - 1)) {
+                    bswap_copy(g_xe_regs + index, ib_host + pos + 2, body - 1);
+                    cb_mark_range(index, body - 1);
+                } else
                 for (uint32_t i = 0; i + 1 < body && pos + 2 + i < dword_count; ++i) {
                     uint32_t r = index + i; if (r >= 0x6000) break;
                     uint32_t v = ib_rd(pos + 2 + i); g_xe_regs[r] = v; cb_mark_range(r, 1); regset_note(r, v); cw_note(r, op, 0, index, body - 1, pos);
