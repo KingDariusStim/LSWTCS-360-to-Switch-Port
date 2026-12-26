@@ -5,8 +5,8 @@
 //    damage to 0 when the target is not a player (outside the hub). A party member's hit on an enemy gets the player's
 //    bit (4) instead, so it counts like a second player's. Bosses (SetBoss) stay the player's job.
 //
-// 2. Enemy numbers (LSWTCS_ENEMYMUL, default 1.5; 1 = off). Each armed, non-droid, computer-controlled party member
-//    multiplies the crowd enemies by this factor (two companions: 1.5 * 1.5 = 2.25). Enemies of one type
+// 2. Enemy numbers (LSWTCS_ENEMYMUL, default 1.5; 1 = off). Crowd enemies are multiplied by this fixed factor,
+//    whoever the companions are and however many (user's rule; it first depended on armed non-droid companions). Enemies of one type
 //    that become active together (less than a second apart) are a group, and a group's new size is rounded down (user's
 //    rule): at 1.5x, 1 stays 1, 2 -> 3, 3 -> 4. The extras are created beside the others with the same type and script.
 //    Extras belong to no AI set, so the level's own set counts do not see them, and they do not respawn by themselves.
@@ -14,6 +14,12 @@
 //    are left out (survey of all .scp files, see HANDOFF_2026-12-26_companions.md), as are bonus, vehicle and boss
 //    scenes, mission mode, challenge mode and network games.
 //
+// 3. Droid companions (LSWTCS_DROIDSWAP, default 1). In Free Play an unarmed droid (R2-D2, C-3PO...) that has been the
+//    computer's character for 2 s steps through the Free Play characters with the game's own function (sub_823F39A8,
+//    one step a frame, as the game's AI does when it needs another ability) until it is an armed non-droid. Story mode is
+//    left alone: only the story's characters are loaded there and the droid is needed for its doors.
+//
+// LSWTCS_GOTOFREE=<character>,<character> makes the test jump a Free Play one with these two (the second is the computer's).
 // LSWTCS_GOTOLEVEL=<scene> (test only): from the hub, go straight to that scene with the game's own GoToNewLevel command.
 // LSWTCS_ENEMYSCENES=all ignores the scene list (test only). [ALLY] lines log scene changes, extras and first kills.
 #include "../../Convert 360/LSWTCS/output/ppc_context.h"
@@ -28,7 +34,10 @@ extern "C" void dbg_ram(const char* fmt, ...);
 extern "C" PPC_FUNC(__imp__sub_82185DA8);   // hit
 extern "C" PPC_FUNC(__imp__sub_82180C08);   // per-frame character update
 extern PPC_FUNC(sub_8218FF78);          // create a character
+extern PPC_FUNC(sub_823F39A8);          // Free Play: next / previous character (r3 character, r4 +1 / -1, r5 sound)
 extern PPC_FUNC(sub_821AB820);          // script command GoToNewLevel (r6 argument strings, r7 count, r8 first call)
+extern PPC_FUNC(sub_82131040);          // test jump: Free Play character list (two characters, area)
+extern PPC_FUNC(sub_82429AD8);          // test jump: level record by name
 extern PPC_FUNC(sub_82420F78);          // network game running? (as script condition NetworkGameOnGoing, 0x82196FE8)
 
 namespace {
@@ -42,6 +51,7 @@ constexpr uint32_t kParty = 0x8309E260;       // 8 pointers
 constexpr uint32_t kLevelMgr = 0x82EF359C;    // -> +296 current level record, name at +0x40
 constexpr uint32_t kCharTable = 0x83074438;   // -> +32 character records (76 bytes, name at +12)
 constexpr uint32_t kChallenge = 0x82FA04C8, kMission = 0x830C0E10;
+constexpr uint32_t kFreePlay = 0x8309BB7C;
 constexpr int kKeepFree = 14, kMaxExtras = 16;
 
 const char* const kScenes[] = {
@@ -149,7 +159,107 @@ void goto_level(PPCContext& ctx, uint8_t* base) {
     PPC_STORE_U32(args, str);
     c.r3.u64 = c.r4.u64 = c.r5.u64 = 0; c.r6.u64 = args; c.r7.u64 = 1; c.r8.u64 = 1;
     ally_log("[ALLY] test jump to '%s'\n", to);
+    if (const char* two = getenv("LSWTCS_GOTOFREE")) {         // what the Free Play menu does (sub_821F4868)
+        int id[2] = {-1, -1}; const char* q = two;
+        for (int k = 0; k < 2 && q; ++k) {
+            const char* e = strchr(q, ','); const size_t len = e ? size_t(e - q) : strlen(q);
+            const uint32_t rec = PPC_LOAD_U32(PPC_LOAD_U32(kCharTable) + 32);
+            for (int i = 0; i < 340; ++i) {
+                char n[48]; gstr(base, PPC_LOAD_U32(rec + i * 76 + 12), n, sizeof n);
+                if (strlen(n) == len && !strncmp(n, q, len)) { id[k] = i; break; }
+            }
+            q = e ? e + 1 : nullptr;
+        }
+        PPCContext f = c;
+        f.r3.u64 = str + 6; f.r4.u64 = 0;
+        sub_82429AD8(f, base);                                 // level record by name
+        const uint32_t rec = f.r3.u32;
+        ally_log("[ALLY] free play with %d and %d, level record %08X\n", id[0], id[1], rec);
+        if (gptr(rec) && id[0] >= 0 && id[1] >= 0) {
+            f = c;
+            f.r3.s64 = id[0]; f.r4.s64 = id[1]; f.r5.s64 = int8_t(PPC_LOAD_U8(rec + 163)); f.r6.s64 = -1; f.r7.u64 = 1;
+            sub_82131040(f, base);                             // builds the list of Free Play characters
+            PPC_STORE_U32(0x82F9FE38, 2); PPC_STORE_U32(kFreePlay, 1); PPC_STORE_U32(kFreePlay - 8, 1);
+        }
+    }
     sub_821AB820(c, base);
+}
+
+bool network_game(PPCContext& ctx, uint8_t* base) {
+    PPCContext c = ctx; c.r1.u64 = (ctx.r1.u32 - 512) & ~15u; c.r3.u64 = 0x830B79C0; c.r4.u64 = 1;
+    sub_82420F78(c, base);
+    return c.r3.u32 & 0xFF;
+}
+
+struct Swap { uint32_t obj; int idle, steps, hold; uint16_t from; bool dup_ok; };
+Swap g_swap[8];
+
+void swap_frame(PPCContext& ctx, uint8_t* base) {
+    static const bool on = env_f("LSWTCS_DROIDSWAP", 1.0f) != 0.0f;
+    static const bool show = getenv("LSWTCS_GOTOFREE") != nullptr;
+    static uint32_t tick = 0;
+    if (show && ++tick % 240 == 0) {                           // test runs: who is in the party, which characters are loaded
+        char n[48];
+        ally_log("[ALLY] free play %u, party:", PPC_LOAD_U32(kFreePlay));
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t q = PPC_LOAD_U32(kParty + 4 * i);
+            if (!gptr(q)) continue;
+            type_name(base, q, n, sizeof n);
+            ally_log(" %d=%s(type %X, state %08X, alive %u, bench %02X)", i, n, type_flags(base, q), PPC_LOAD_U32(q + 508),
+                     PPC_LOAD_U8(q + 651), PPC_LOAD_U32(q + 3848) & 0xFFu);
+        }
+        const uint32_t tb = PPC_LOAD_U32(kCharTable), cnt = gptr(tb) ? PPC_LOAD_U32(tb + 16) : 0, rec = gptr(tb) ? PPC_LOAD_U32(tb + 24) : 0;
+        ally_log("\n[ALLY] loaded %u, party ones:", cnt);
+        for (uint32_t i = 0; gptr(rec) && i < cnt && i < 340; ++i) {
+            const uint32_t id = PPC_LOAD_U16(rec + i * 84);
+            if (id < 340 && (PPC_LOAD_U8(rec + i * 84 + 2) | PPC_LOAD_U8(rec + i * 84 + 3)) & 1) {
+                gstr(base, PPC_LOAD_U32(PPC_LOAD_U32(tb + 32) + id * 76 + 12), n, sizeof n); ally_log(" %s", n);
+            }
+        }
+        ally_log("\n");
+    }
+    if (!on || !PPC_LOAD_U32(kFreePlay)) return;
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t p = PPC_LOAD_U32(kParty + 4 * i); Swap& s = g_swap[i];
+        if (s.obj != p) { s = Swap{}; s.obj = p; }
+        if (!gptr(p) || !active(base, p) || is_player(base, p) || (PPC_LOAD_U32(p + 3848) & 0x80u)) {
+            s.idle = s.steps = s.hold = 0; continue;           // a player had it: start over
+        }
+        if (s.hold > 0) { --s.hold; continue; }
+        const uint32_t f = type_flags(base, p);
+        const uint16_t type = PPC_LOAD_U16(p + 4220);
+        const bool droid = (f & 0x10u) && !(f & 0x88u), armed = (f & 0x88u) && !(f & 0x10u);
+        if (!s.steps && !droid) { s.idle = 0; continue; }
+        if (++s.idle < 120) continue;
+        char a[48], b[48];
+        if (s.steps && armed) {
+            bool dup = false;
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t q = PPC_LOAD_U32(kParty + 4 * j);
+                if (j != i && gptr(q) && active(base, q) && PPC_LOAD_U16(q + 4220) == type) dup = true;
+            }
+            if (!dup || s.dup_ok) {
+                type_name(base, p, b, sizeof b);
+                ally_log("[ALLY] droid companion swapped to %s after %d steps\n", b, s.steps);
+                s.idle = s.steps = 0; s.dup_ok = false; s.hold = 600;   // if the game wants the droid back, leave it 10 s
+                continue;
+            }
+        }
+        if (!s.steps) {
+            if (network_game(ctx, base)) return;
+            s.from = type; type_name(base, p, a, sizeof a);
+            ally_log("[ALLY] companion %s: looking for an armed character\n", a);
+        }
+        PPCContext c = ctx;
+        c.r1.u64 = (ctx.r1.u32 - 512) & ~15u; c.r3.u64 = p; c.r4.u64 = 1; c.r5.u64 = 0;
+        sub_823F39A8(c, base);
+        ++s.steps;
+        const uint16_t now = PPC_LOAD_U16(p + 4220);
+        if (now == type || now == s.from || s.steps >= 64) {    // refused, or once round without a match
+            ally_log("[ALLY] no match after %d steps%s\n", s.steps, now == type ? " (game refused)" : "");
+            s.dup_ok = !s.dup_ok; s.idle = s.steps = 0; s.hold = 300;
+        }
+    }
 }
 
 void crowd_frame(PPCContext& ctx, uint8_t* base) {
@@ -180,20 +290,11 @@ void crowd_frame(PPCContext& ctx, uint8_t* base) {
         if (!s.on) { s.on = true; s.type = type; fresh[nf++] = i; any = true; }
     }
     if (!any) return;
-    int allies = 0;
-    for (int i = 0; i < 8; ++i) {
-        const uint32_t p = PPC_LOAD_U32(kParty + 4 * i);
-        if (!gptr(p) || !active(base, p) || is_player(base, p) || (PPC_LOAD_U32(p + 3848) & 0x80u)) continue;
-        const uint32_t f = type_flags(base, p);
-        if ((f & 0x88u) && !(f & 0x10u)) ++allies;             // blaster or Jedi, not a droid
-    }
-    if (!allies) return;
     if (PPC_LOAD_U32(kChallenge)) return;
     const uint32_t mis = PPC_LOAD_U32(kMission);
     if (gptr(mis) && PPC_LOAD_U8(mis + 29) && PPC_LOAD_U32(mis + 4)) return;
-    { PPCContext c = ctx; c.r1.u64 = (ctx.r1.u32 - 512) & ~15u; c.r3.u64 = 0x830B79C0; c.r4.u64 = 1;
-      sub_82420F78(c, base); if (c.r3.u32 & 0xFF) return; }
-    const float extra = powf(mul, float(allies)) - 1.0f;
+    if (network_game(ctx, base)) return;
+    const float extra = mul - 1.0f;
     constexpr uint32_t kGap = 60;                              // frames without a new one of the type: next group
     for (int k = 0; k < nf; ++k) {
         const uint32_t o = objs + fresh[k] * kObjSize;
@@ -213,7 +314,7 @@ void crowd_frame(PPCContext& ctx, uint8_t* base) {
             if (i < kMaxObj) g_slot[i] = Slot{true, true, PPC_LOAD_U16(n + 4220)};
             ++used; ++extras; ++g_made;
             char s[48]; type_name(base, o, s, sizeof s);
-            if (g_made <= 400) ally_log("[ALLY] extra %s #%u (group of %d, allies %d, extras alive %d, slots %d/64)\n", s, g_made, g.size, allies, extras, used);
+            if (g_made <= 400) ally_log("[ALLY] extra %s #%u (group of %d, extras alive %d, slots %d/64)\n", s, g_made, g.size, extras, used);
         }
     }
 }
@@ -241,6 +342,7 @@ PPC_FUNC(sub_82185DA8) {
 
 PPC_FUNC(sub_82180C08) {
     __imp__sub_82180C08(ctx, base);
+    swap_frame(ctx, base);
     crowd_frame(ctx, base);
     goto_level(ctx, base);
 }
