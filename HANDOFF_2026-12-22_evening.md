@@ -450,3 +450,11 @@ Profile through the log, no `get`: `LSWTCS_SAMPLEPROF=1 LSWTCS_SAMPLEPROF_LOG=1`
   PC test: the 02:40 value is found and repaired, 200k random operations without a false alarm. Emulator, Ep 6 L3: 0 damaged. The
   second thread seen there is probably Mesa's glthread (on in the emulator, `LSWTCS_GLTHREAD=0` on the console).
   Driver libraries from before: `switch/mesa/build/install_before_heapcheck`.
+- **Checker results on the console (12-26, 11:20-11:56)**: one 11 min run without the profiler (43 fps, walk 12.9 + record 8.2, GPU 20.5 ms,
+  299k checks) and six counted runs with it (route + `SAMPLEPROF_HOLD=0`, ~50k checks each): 0 damaged, 0 changes from another thread.
+  The 02:40 damage is NOT reproduced and NOT explained. The profiler is released ~1 s after the level loads, and the driver evicts and
+  rebuilds the list (1023 -> 2047 KB) ~4 s before the heavy scene, i.e. at nearly the same moment, in the crash run too (its log
+  does not show the rebuild itself). The build stays on the SD: watch for `[NVHEAP] DAMAGED` in normal play.
+- The recorded hub walk misses the level door now and then (2 of 9 runs; the Plus press then opens the pause menu): count a run only if
+  `SAMPLEPROF_HOLD=0` was sent and several `[CPSTAT]` lines show > 5000 draws. `No such device` after a macro timeout is only
+  usblink closing.
