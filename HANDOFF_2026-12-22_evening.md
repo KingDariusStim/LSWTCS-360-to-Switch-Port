@@ -443,3 +443,10 @@ Profile through the log, no `get`: `LSWTCS_SAMPLEPROF=1 LSWTCS_SAMPLEPROF_LOG=1`
   (5856 events) also appears in runs that survived. The profiler is not on the crashing stack; its part is unproven either way.
 - Next: a build that checks this list at each upload and logs the damaged node (all 40 bytes) and its neighbours, then repeat the route.
 - env.txt on the SD is back to the normal play env. mtp.ps1: set LSW_MTP_SERIAL when two consoles are connected.
+- **Checker build (12-26, `builds_keep/lswtcs_heapwatch`, CRC E12C34EF, on the SD)**: `switch/mesa/mesa_heapcheck_edits.py` keeps a copy
+  of every node of the shader-code list and compares at each upload / free and at 5 points a frame (`LSWTCS_HEAPCHK=0` drops the frame
+  points). Damage: `[NVHEAP] DAMAGED` with the bytes, their surroundings and the last good check, then it is put back (the game goes on,
+  so a quiet run does NOT prove the cause is gone: look for the line). It also adds a lock and logs changes from another thread.
+  PC test: the 02:40 value is found and repaired, 200k random operations without a false alarm. Emulator, Ep 6 L3: 0 damaged. The
+  second thread seen there is probably Mesa's glthread (on in the emulator, `LSWTCS_GLTHREAD=0` on the console).
+  Driver libraries from before: `switch/mesa/build/install_before_heapcheck`.

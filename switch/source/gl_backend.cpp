@@ -3558,6 +3558,14 @@ void swap_job(void*) {
     g_pipe_cv.notify_all();
 }
 
+// [NVHEAP] stray-write watch on the driver's shader-code list (switch/mesa/mesa_heapcheck_edits.py; crash of 2026-12-26 02:40).
+// The driver checks at every shader upload; these add fixed points in each frame. LSWTCS_HEAPCHK=0 leaves them out.
+extern "C" __attribute__((weak)) unsigned lsw_nvheap_check(const char* where);
+extern "C" __attribute__((weak)) void lsw_nvheap_stats(unsigned* nodes, unsigned long* checks, unsigned* damaged, unsigned* foreign);
+extern "C" void lsw_heapchk(const char* where) {
+    static const bool on = lsw_nvheap_check && env_on("LSWTCS_HEAPCHK", true);
+    if (on) lsw_nvheap_check(where);
+}
 extern "C" __attribute__((weak)) void lsw_clocks_report(const char*) {}   // platform_switch.cpp
 extern "C" __attribute__((weak)) int lsw_cp_state() { return -1; }   // kernel_stubs.cpp CP thread: 0 idle 1 walking 2 present wait 3 turn wait
 extern "C" void lsw_sampleprof_render_thread();   // kernel_stubs.cpp: sampler slot 63 for this thread
@@ -3592,7 +3600,9 @@ void render_thread_main() {
         }
         const uint64_t t0 = gp_now();
         if (!g_glpipe) span_begin();
+        lsw_heapchk("render: before replay");
         const PresentSrc shown = replay();
+        lsw_heapchk("render: after replay");
         { RpScope rp(RP_FENCE); arena_fence(); }
         const uint64_t t_replay = gp_now() - t0;
         g_gpuprof[GP_REPLAY] += t_replay;
@@ -3627,6 +3637,7 @@ void render_thread_main() {
             if (cap_queue()) prev_frame = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
             if (!swapped) ++g_swap_fail;
         }
+        lsw_heapchk("render: after swap");
         frame_done(presented);
         if (presented % 1800 == 0) lsw_clocks_report("replay");   // [NX] clocks every ~30 s (the GPU frame is bandwidth-bound)
         if (gldiag_on()) {   // DIAG: [GLPROF] render-thread stages, average per replay over the last 60
@@ -3674,6 +3685,11 @@ void render_thread_main() {
             // cost ~300 ms on the render thread every 600 swaps (one 30 fps second in every 14, USB stats 2026-12-20);
             // LSWTCS_NXMEM=1 restores it, and the USB link's `report 1` prints it on demand.
             lsw_nxmem_report("swap", nxmem_full() ? 1 : 0);
+            if (lsw_nvheap_stats) {
+                unsigned nodes, damaged, foreign; unsigned long checks;
+                lsw_nvheap_stats(&nodes, &checks, &damaged, &foreign);
+                printf("[NVHEAP] %u nodes, %lu checks, %u damaged, %u changes from another thread\n", nodes, checks, damaged, foreign);
+            }
         }
     }
 }

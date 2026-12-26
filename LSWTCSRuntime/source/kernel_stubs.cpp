@@ -3510,6 +3510,7 @@ static std::atomic<uint64_t> g_cp_late_locks{0};     // CP loop: re-taking g_cp_
 // LSWTCS_CPIDLE=cv: the idle wait is a condition-variable timed wait (until 2026-12-22). Default: a plain sleep poll
 // outside the mutex. CPTRACE 2026-12-22: 250 us condvar waits returned 1-4 ms late ~1.3x a frame even at priority 0x2A.
 static bool cp_idle_cv() { static const bool cv = [] { const char* e = getenv("LSWTCS_CPIDLE"); return e && e[0] == 'c'; }(); return cv; }
+extern "C" __attribute__((weak)) void lsw_heapchk(const char*) {}   // gl_backend.cpp: driver list stray-write watch
 static void cp_pass2_run(int mode);           // 0: until the ring moves / a request; 1: through the next SWAP event; 2: everything
 static void cp_ev_tile(uint8_t kind, TileIbRec* r, uint32_t addr, uint32_t len) {
     CpSplitEv ev{}; ev.kind = kind; ev.trec = r; ev.dma_base = addr; ev.dma_size = len; ev.jend = uint32_t(g_jr.size());
@@ -6958,7 +6959,9 @@ static void cp_thread_main(uint32_t sp, uint32_t pcr, uint32_t toc) {
         g_cp_cv_done.notify_all();
         if (cpsplit_on() && g_ev_head < g_ev.size()) {   // pass 2: the deferred records, until the guest kicks again
             g_cp_state.store(1, std::memory_order_relaxed);
+            lsw_heapchk("CP: before record");
             cp_pass2_run(0);
+            lsw_heapchk("CP: after record");
             g_cp_state.store(0, std::memory_order_relaxed);
         }
     }
