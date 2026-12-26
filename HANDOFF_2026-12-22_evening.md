@@ -399,4 +399,25 @@ Build: `switch/builds_keep/lswtcs_depthfix.*`. Capture: `switch/hwlogs/capture_2
   in a heavy frame pass 2 is behind, so it silently gave up. The old test also needed every differing register written before the
   first draw. Now the walk tracks, per register, the draw at which the IB first writes it, copies from the draw where all differing
   registers are rewritten, and checks each packet against tile 0's. Eden hub: 436 of 442 repeats copied, 0 mismatches, picture ok.
-  `[CPSTAT]` every 300 swaps: walk / record ms, copies, rejects. NOT yet measured on the console.
+  `[CPSTAT]` every 300 swaps: walk / record ms, copies, rejects. Console: 24 -> ~25 fps, 0 mismatches.
+
+### Overnight 2026-12-26: 28.6 -> 43.0 fps in the steady part of the cutscene (stock clocks, same replayed route)
+
+Unattended test loop: `usblink.py restart --macro switch/tools/macros/title_to_ep6l3.macro` goes from a cold start to the level
+in ~80 s (the user's own inputs, `LSWTCS_PADLOG=1` + `usblink.py padmacro`). No input is needed after the load. The sampling
+profiler slows the hub walk enough to miss the door: use `LSWTCS_SAMPLEPROF_HOLD=1` and release it from the macro (`cmd set ...=0`).
+Profile through the log, no `get`: `LSWTCS_SAMPLEPROF=1 LSWTCS_SAMPLEPROF_LOG=1`, then `switch/tools/sproflog.py <log> <elf>`.
+
+| step | fps (+40-70 s) | walk | record | replay |
+|---|---|---|---|---|
+| lswtcs_tileskip (start) | 28.6 | 30 ms | 18.8 ms | 27.6 ms |
+| short walk of repeats + no hashes for known copies (ae69a40) | 29.3 | 29.6 | 16.9 | 17.0 |
+| small records, copies in place, block compares (15ae1ea) | 42.0 | 16.4 | 8.6 | 19.0 |
+| command-stream prefetch, one-pass dead-work search (2f5bc2d) | 43.0 | 12.8 | 8.1 | 17.1 |
+
+- **The CP thread was busy for the whole frame, copying.** A draw record was 1,760 B, 1,408 of them texture / sampler tables only
+  the D3D12 replay reads; ~6,500 records a frame, copied more than once. Left out on the Switch (`lsw_gpu_frame.h`).
+- **Short walk** (`LSWTCS_TILEFF`, default 1): a repeat executes only the packets something still reads (~28 %). It did NOT move the
+  walk time by itself: parsing was not the cost. `=2` walks in full and checks the list: 2.0 M checks in this level, 0 failed.
+- **GPU is now the limit**: 20.3 ms busy + ~2 ms gap. `[GLGPU]`: scene draws 9.8, full-screen passes 5.7, 35 resolves 4.9 ms (two
+  shadow maps and the scene's colour / depth bands are most of it). Clear quads ~1.1 ms: glClear would save at most ~0.5 ms.
