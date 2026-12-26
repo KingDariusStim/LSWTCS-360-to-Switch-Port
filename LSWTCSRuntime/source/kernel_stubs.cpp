@@ -6,6 +6,9 @@
 #ifndef LSW_DATA_DIR
 #define LSW_DATA_DIR LSW_ROOT_DIR "/Convert 360/LSWTCS"
 #endif
+#ifdef __SWITCH__
+#include <arm_neon.h>
+#endif
 #include <set>
 #include "../../Convert 360/LSWTCS/output/ppc_context.h"
 #include <cstdio>
@@ -964,6 +967,9 @@ extern "C" void lsw_sampleprof_render_thread() {
 }
 static void sampleprof_loop(int mode) {
     lsw_profiler_thread_setup();
+    // LSWTCS_SAMPLEPROF_HOLD=1: no sampling (it slows the game, a replayed route then goes wrong) until the USB link's
+    // `set LSWTCS_SAMPLEPROF_HOLD=0`.
+    for (const char* e; (e = getenv("LSWTCS_SAMPLEPROF_HOLD")) && e[0] == '1';) Sleep(500);
     std::unordered_map<uint64_t, uint32_t> hist, hist_lr; uint64_t samples = 0, idle = 0, nohandle = 0, t_dump = GetTickCount64();
     uint64_t nohandle_id[LSW_SCHED_MAX] = {};
     uint64_t io_last = 0, t_io = 0;
@@ -3413,10 +3419,22 @@ static std::vector<uint32_t> g_jr;        // register-write journal: header reg 
 static size_t g_jr_head = 0;              // replayed up to here
 // Tile skipping: while the walk captures a tiled IB, the draw index at which it first writes each register (tile_skip_begin).
 static uint16_t* g_tskip_fw = nullptr; static uint32_t g_tskip_pos = 0;   // 0xFFFF = not written; draw packets of this IB so far
+static inline void bswap_copy(uint32_t* dst, const uint32_t* src, uint32_t n) {
+    uint32_t i = 0;
+#ifdef __SWITCH__
+    for (; i + 4 <= n; i += 4) vst1q_u8(reinterpret_cast<uint8_t*>(dst + i), vrev32q_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(src + i))));
+#endif
+    for (; i < n; ++i) dst[i] = __builtin_bswap32(src[i]);
+}
 static inline void tskip_wrote(uint32_t reg, uint32_t n) {
     if (!g_tskip_fw) return;
     const uint16_t at = uint16_t(std::min<uint32_t>(g_tskip_pos, 0xFFFE));
-    for (uint32_t i = reg; i < reg + n && i < 0x6004u; ++i) if (g_tskip_fw[i] == 0xFFFF) g_tskip_fw[i] = at;
+    uint32_t i = reg; const uint32_t end = std::min(reg + n, 0x6004u);
+#ifdef __SWITCH__
+    const uint16x8_t v = vdupq_n_u16(at);     // positions only grow: "first" is the minimum
+    for (; i + 8 <= end; i += 8) vst1q_u16(g_tskip_fw + i, vminq_u16(vld1q_u16(g_tskip_fw + i), v));
+#endif
+    for (; i < end; ++i) if (g_tskip_fw[i] == 0xFFFF) g_tskip_fw[i] = at;
 }
 static inline void jrn(uint32_t reg, uint32_t n) {
     if (reg < 0x6000u) tskip_wrote(reg, std::min(n, 0x6000u - reg));
@@ -4645,6 +4663,7 @@ struct TileIbRec {
     std::vector<uint64_t> ff_masks;    // the distinct bin masks predicated packets were tested with
     std::vector<uint32_t> ff_list;     // built per repeat: positions to execute
     uint64_t ff_mask0 = 0, ff_mask1 = 0;         // bin mask at entry / at the end
+    uint64_t ff_run = 0; uint32_t ff_from = ~0u;   // what ff_list was built for: masks executed, first copied draw
     bool ff_ok = false;
     std::vector<uint32_t> entry;       // register file at tile 0's IB entry, then VS / PS address and size
     std::vector<uint16_t> first_write; // per register: tile 0's draw index at the IB's first write of it (0xFFFF: never)
@@ -4661,6 +4680,7 @@ static uint32_t g_tskip_q = 0;                 // draw packets of the current re
 static uint32_t g_tskip_from = 0;              // current repeat: draws before this index are recorded normally
 static bool g_tskip_broken = false;            // current repeat: its packets stopped matching tile 0's, the rest is recorded normally
 static uint64_t g_tskip_plain = 0;             // repeat draws recorded normally
+static uint64_t g_tskip_states = 0;              // copies whose viewport and system constants had to be computed
 static uint64_t g_tskip_ibs_repeated = 0, g_tskip_ibs_rejected = 0, g_tskip_copies = 0, g_tskip_mismatch = 0;
 // The capture (a 96 KB register-file snapshot per ring IB, a 24k-register compare at its first draw) is armed only
 // while the scene tiles: a ring IB walked twice in one frame with another bin select arms it for 120 frames; the
@@ -4704,21 +4724,31 @@ static inline uint32_t tskip_state(uint32_t i) {
 // RB_ALPHA_REF 0x210E: lsw_gpu_tile_state patches the copy's alpha_test_reference from this tile's registers.
 static inline bool tskip_per_tile(uint32_t i) { return (i >= 0x2080 && i <= 0x2082) || i == 0x2319 || (i >= 0x0A2F && i <= 0x0A31) || i == 0x210E; }
 static void tile_ff_begin(TileIbRec& r, uint32_t addr, uint32_t len, uint32_t from);
+static bool g_tskip_memo = false;   // tile_skip_copy's previous result may be reused (cleared at every repeat's start)
 static int tile_ff_mode();
 // Ring-level IB about to be walked.
 static void tile_skip_begin(uint32_t addr, uint32_t len) {
     g_tskip_capture = g_tskip_repeat = nullptr; g_tskip_fw = nullptr;
     if (!tskip_on() || len < 64) return;
     std::unordered_map<uint64_t, TileIbRec>& ibs = g_tskip_ibs[g_shm_frame & 1];
-    if (g_tskip_frame != g_shm_frame) { ibs.clear(); g_tskip_frame = g_shm_frame; }
+    static std::vector<TileIbRec> spare;         // records with their buffers (~400 KB each in a heavy level), reused
+    if (g_tskip_frame != g_shm_frame) {
+        for (auto& kv : ibs) if (!kv.second.entry.empty() && spare.size() < 12) spare.push_back(std::move(kv.second));
+        ibs.clear(); g_tskip_frame = g_shm_frame;
+    }
     const uint64_t key = (uint64_t(addr) << 32) | len;
     auto it = ibs.find(key);
     if (it == ibs.end()) {
         TileIbRec& r = ibs[key];
         r.bin_select = g_bin_select;
         if (!tskip_armed()) return;              // light record: only to notice a repeat
+        if (!spare.empty()) {
+            r = std::move(spare.back()); spare.pop_back(); r.bin_select = g_bin_select;
+            r.ops.clear(); r.ff_masks.clear(); r.ff_list.clear(); r.pkts.clear(); r.draws.clear(); r.ff_ok = false; r.ff_from = ~0u;
+        }
         r.entry.resize(kTskipRegs);
-        for (uint32_t i = 0; i < kTskipRegs; ++i) r.entry[i] = tskip_state(i);
+        memcpy(r.entry.data(), g_xe_regs, 0x6000 * 4);
+        for (uint32_t i = 0x6000; i < kTskipRegs; ++i) r.entry[i] = tskip_state(i);
         r.first_write.assign(kTskipRegs, 0xFFFF);
         r.first_write[0x21FC] = 0;               // VGT_DRAW_INITIATOR: set by every draw itself
         g_tskip_fw = r.first_write.data(); g_tskip_pos = 0;
@@ -4739,6 +4769,7 @@ static void tile_skip_begin(uint32_t addr, uint32_t len) {
     // Shader, fetch and bool constants the IB never writes: whatever tile 0 used is right for the repeat too.
     uint32_t from = 0, at = 0;
     for (uint32_t i = 0; i < kTskipRegs; ++i) {
+        if (!(i & 63) && i < 0x6000 && !memcmp(g_xe_regs + i, r.entry.data() + i, 256)) { i += 63; continue; }
         if (tskip_state(i) == r.entry[i] || tskip_per_tile(i)) continue;
         const uint32_t fw = r.first_write[i];
         if (fw == 0xFFFF && i >= 0x4000 && i < 0x4A00) continue;
@@ -4754,7 +4785,7 @@ static void tile_skip_begin(uint32_t addr, uint32_t len) {
     g_tskip_from = from; g_tskip_pos = 0; g_tskip_broken = false;
     g_tskip_repeat = &r;
     tile_ff_begin(r, addr, len, from);
-    if (cpsplit_on()) cp_ev_tile(3, &r, addr, len); else g_tskip_q = 0;
+    if (cpsplit_on()) cp_ev_tile(3, &r, addr, len); else { g_tskip_q = 0; g_tskip_memo = false; }
     ++g_tskip_ibs_repeated;
     g_tskip_trial_hit = true; g_tskip_backoff = 120; g_tskip_armed_until = g_shm_frame + 120;   // an accepted repeat keeps the capture armed
 }
@@ -4828,6 +4859,9 @@ static const char* tile_ff_build(TileIbRec& r, uint32_t from) {   // null, or wh
     for (const TileFfOp& o : r.ops) if (o.kind == 2) { draws0 += run0[o.mask]; if (run[o.mask] && draws++ == from) g_ff_start_pos = o.pos; }
     if (draws0 != r.pkts.size()) { g_ff_start_pos = ~0u; return "draws outside the IB's own packets"; }
     if (draws != draws0) { g_ff_start_pos = ~0u; return "another number of draws"; }
+    uint64_t bits = 0; for (size_t m = 0; m < r.ff_masks.size(); ++m) bits |= uint64_t(run[m]) << m;
+    if (r.ff_from == from && r.ff_run == bits) return nullptr;             // the same packets as for the previous repeat
+    r.ff_from = from; r.ff_run = bits;
     static uint8_t need[0x6004 + 64];
     memset(need, 1, sizeof need);
     r.ff_list.clear();
@@ -4930,22 +4964,38 @@ static bool tile_skip_copy(uint32_t initiator, TileIbRec& r) {
     const uint32_t idx = r.draws[g_tskip_q++];
     if (idx == UINT32_MAX) return false;   // tile 0 did not record this draw either
     LswGpuFrame& f = g_gpu_frame_build;
-    LswGpuDrawRec c = f.draws[idx];
+    if (f.draws.size() == f.draws.capacity()) f.draws.reserve(f.draws.size() * 2 + 64);
+    f.draws.push_back(f.draws[idx]);        // the capacity is there: the source stays valid
+    LswGpuDrawRec& c = f.draws.back();
     g_xe_regs[0x21FC] = initiator;          // as gpu_record_draw_impl, for the viewport calculation
     // This tile's viewport and scissor, and its own system constants (tile 0's with the viewport-derived fields
     // patched), so the copy also draws correctly when the replay does not untile its group: it used to be dropped
     // there, and whatever only this tile showed was never drawn (Switch 2026-10-11, Episode I palace: characters cut
     // off at row 320, tile 0's bottom; 388k copies dropped in one session).
-    alignas(16) uint8_t sys[2048];
-    if (c.cb_sys_size && c.cb_sys_size <= sizeof sys && size_t(c.cb_sys_off) + c.cb_sys_size <= f.arena.size()) {
-        memcpy(sys, f.arena.data() + c.cb_sys_off, c.cb_sys_size);
-        lsw_gpu_tile_state(g_xe_regs, c.ps_writes_depth, c.viewport, c.scissor, sys);
-        c.cb_sys_off = f.put_block(0, c.cb_sys_size, sys, c.cb_sys_size, nullptr, 0, true);
+    // Both depend on these registers alone (draw_util GetHostViewportInfo / GetNormalizedDepthControl / GetScissor, and
+    // lsw_gpu_tile_state): a copy whose registers and source constants equal the previous copy's takes its results.
+    static uint32_t m_regs[24], m_src = ~0u, m_sys = 0; static float m_vp[6]; static uint32_t m_sc[4];
+    uint32_t k[24] = {g_xe_regs[0x2000], g_xe_regs[0x2002], g_xe_regs[0x200E], g_xe_regs[0x200F], g_xe_regs[0x2080], g_xe_regs[0x2081],
+                      g_xe_regs[0x2082], g_xe_regs[0x210E], g_xe_regs[0x210F], g_xe_regs[0x2110], g_xe_regs[0x2111], g_xe_regs[0x2112],
+                      g_xe_regs[0x2113], g_xe_regs[0x2114], g_xe_regs[0x2200], g_xe_regs[0x2204], g_xe_regs[0x2205], g_xe_regs[0x2206],
+                      g_xe_regs[0x2208], g_xe_regs[0x2302], initiator & 0x3Fu, c.ps_writes_depth, c.cb_sys_size, 0};
+    const bool same = g_tskip_memo && !memcmp(k, m_regs, sizeof k);
+    if (same && m_src == c.cb_sys_off) {
+        memcpy(c.viewport, m_vp, sizeof m_vp); memcpy(c.scissor, m_sc, sizeof m_sc); c.cb_sys_off = m_sys;
     } else {
-        lsw_gpu_viewport_scissor(g_xe_regs, c.ps_writes_depth, c.viewport, c.scissor);
+        m_src = c.cb_sys_off;
+        alignas(16) uint8_t sys[2048];
+        if (c.cb_sys_size && c.cb_sys_size <= sizeof sys && size_t(c.cb_sys_off) + c.cb_sys_size <= f.arena.size()) {
+            memcpy(sys, f.arena.data() + c.cb_sys_off, c.cb_sys_size);
+            lsw_gpu_tile_state(g_xe_regs, c.ps_writes_depth, c.viewport, c.scissor, sys);
+            c.cb_sys_off = f.put_block(0, c.cb_sys_size, sys, c.cb_sys_size, nullptr, 0, true);
+        } else {
+            lsw_gpu_viewport_scissor(g_xe_regs, c.ps_writes_depth, c.viewport, c.scissor);
+        }
+        memcpy(m_regs, k, sizeof k); memcpy(m_vp, c.viewport, sizeof m_vp); memcpy(m_sc, c.scissor, sizeof m_sc); m_sys = c.cb_sys_off;
+        g_tskip_memo = true; ++g_tskip_states;
     }
     c.tile_repeat = idx + 1;
-    f.draws.push_back(c);
     ++g_tskip_copies;
     return true;
 }
@@ -5103,7 +5153,7 @@ static void cp_pass2_run(int mode) {
                 break;
             }
 #ifdef __SWITCH__
-            case 3: g_tskip_q = 0; break;
+            case 3: g_tskip_q = 0; g_tskip_memo = false; break;
             case 4: tile_skip_check(*ev.trec, ev.dma_base, ev.dma_size); break;
 #endif
             default: break;
@@ -5156,7 +5206,7 @@ static void cp_pass2_run(int mode) {
     g_p2_ns += gp_now() - t0; g_p2_events += n;
 #ifdef __SWITCH__
     {   // [CPSTAT] every 300 swaps: the CP thread's two passes, and what the tile skipping saved
-        static uint64_t ns = 0, sw0 = 0, walk0 = 0, copies0 = 0, plain0 = 0, rep0 = 0, rej0 = 0, mis0 = 0, draws0 = 0, ff0 = 0, ffk0 = 0, ffa0 = 0;
+        static uint64_t ns = 0, sw0 = 0, walk0 = 0, copies0 = 0, plain0 = 0, rep0 = 0, rej0 = 0, mis0 = 0, draws0 = 0, ff0 = 0, ffk0 = 0, ffa0 = 0, st0 = 0;
         ns += gp_now() - t0;
         static uint64_t swaps = 0, last = 0;
         if (g_p2_swaps < last) last = 0;   // the counter below restarts every 1200 swaps
@@ -5164,12 +5214,12 @@ static void cp_pass2_run(int mode) {
         if (swaps - sw0 >= 300) {
             const double k = double(swaps - sw0);
             printf("[CPSTAT] per frame: walk %.1f ms + record %.1f ms | %.0f draws, %.0f of them tile copies, %.0f repeats recorded normally | "
-                   "repeated IBs %.1f, rejected %.1f, count mismatches %llu | short walks %.1f (%.0f of %.0f packets), checks %llu, failed %llu\n",
+                   "repeated IBs %.1f, rejected %.1f, count mismatches %llu | copy states %.0f | short walks %.1f (%.0f of %.0f packets), checks %llu, failed %llu\n",
                    (g_gpuprof[GP_WALK] - walk0) / 1e6 / k, ns / 1e6 / k, (g_gpuprof[GP_DRAWS] - draws0) / k, (g_tskip_copies - copies0) / k,
                    (g_tskip_plain - plain0) / k, (g_tskip_ibs_repeated - rep0) / k, (g_tskip_ibs_rejected - rej0) / k,
-                   (unsigned long long)(g_tskip_mismatch - mis0), (g_ff_used - ff0) / k, (g_ff_ops_kept - ffk0) / k, (g_ff_ops_all - ffa0) / k,
+                   (unsigned long long)(g_tskip_mismatch - mis0), (g_tskip_states - st0) / k, (g_ff_used - ff0) / k, (g_ff_ops_kept - ffk0) / k, (g_ff_ops_all - ffa0) / k,
                    (unsigned long long)g_ffv_checks, (unsigned long long)g_ff_bad);
-            ff0 = g_ff_used; ffk0 = g_ff_ops_kept; ffa0 = g_ff_ops_all;
+            st0 = g_tskip_states; ff0 = g_ff_used; ffk0 = g_ff_ops_kept; ffa0 = g_ff_ops_all;
             ns = 0; sw0 = swaps; walk0 = g_gpuprof[GP_WALK]; copies0 = g_tskip_copies; plain0 = g_tskip_plain; draws0 = g_gpuprof[GP_DRAWS];
             rep0 = g_tskip_ibs_repeated; rej0 = g_tskip_ibs_rejected; mis0 = g_tskip_mismatch;
         }
@@ -5573,10 +5623,12 @@ static bool gpu_record_draw_impl(uint32_t initiator, uint32_t dma_base, uint32_t
     memcpy(r.viewport, d.viewport, sizeof(r.viewport)); memcpy(r.scissor, d.scissor, sizeof(r.scissor));
     r.ps_tex_count = d.ps_tex_count; r.ps_smp_count = d.ps_smp_count;
     r.vs_tex_count = d.vs_tex_count; r.vs_smp_count = d.vs_smp_count;
+#ifndef __SWITCH__
     for (uint32_t i = 0; i < d.ps_tex_count && i < 32; ++i) { r.ps_tex_fetch[i] = uint8_t(d.ps_tex[i].fetch_constant); r.ps_tex_dim[i] = uint8_t(d.ps_tex[i].dimension); }
     for (uint32_t i = 0; i < d.vs_tex_count && i < 32; ++i) { r.vs_tex_fetch[i] = uint8_t(d.vs_tex[i].fetch_constant); r.vs_tex_dim[i] = uint8_t(d.vs_tex[i].dimension); }
     for (uint32_t i = 0; i < d.ps_smp_count && i < 32; ++i) r.ps_smp[i] = d.ps_smp[i];
     for (uint32_t i = 0; i < d.vs_smp_count && i < 32; ++i) r.vs_smp[i] = d.vs_smp[i];
+#endif
     // (r was built in place in f.draws)
     if (recprof) {
         rp_tail += gp_now() - rp0;
@@ -5797,7 +5849,7 @@ static void pm4_extract_ib(uint32_t phys_addr, uint32_t dword_count, int depth) 
                 // per-register hooks only where they act (regset_note: 0x2000-0x23FF and 0x4800-0x4805;
                 // pm4_reg_side_effect: 0x578-0x57F). Same result as the loop below, ~1/3 of the walker's samples.
                 const uint32_t* src = ib_host + pos + 1;
-                for (uint32_t i = 0; i < n; i++) g_xe_regs[reg + i] = __builtin_bswap32(src[i]);
+                bswap_copy(g_xe_regs + reg, src, n);
                 cb_mark_range(reg, n); jrn(reg, n);
                 if (g_cw_on && reg < 0x4400 && reg + n > 0x4000)
                     for (uint32_t r = std::max(reg, 0x4000u); r < std::min(reg + n, 0x4400u); ++r)

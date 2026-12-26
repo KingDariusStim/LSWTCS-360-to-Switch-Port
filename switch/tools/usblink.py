@@ -336,6 +336,8 @@ def run_macro(link, path, mark_hook=None):
                 if time.time() > deadline:
                     sys.exit(f"macro: waitlog timed out after {w[1]} ms: {text}")
                 time.sleep(0.5)
+        elif op == "cmd" and len(w) >= 2:   # any console command, e.g. cmd set LSWTCS_SAMPLEPROF_HOLD=0
+            link.cmd(line.split(None, 1)[1], wait=False)
         elif op == "mark":
             text = line[5:].strip()
             print(f"[macro] {time.strftime('%H:%M:%S')} {text}")

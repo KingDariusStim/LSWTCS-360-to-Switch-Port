@@ -51,9 +51,12 @@ struct LswGpuDrawRec {
   uint32_t blendcontrol, color_mask, depthcontrol, sc_mode_cntl;
   float viewport[6]; uint32_t scissor[4];
   uint32_t ps_tex_count, ps_smp_count, vs_tex_count, vs_smp_count;
-  // Texture bindings: fetch constant index + dimension per slot (resolved at replay).
+  // Texture bindings: fetch constant index + dimension per slot (resolved at replay). D3D12 replay only: the GL one takes
+  // them from the shader (LswGlShaderUnit). 1,408 of the record's 1,760 bytes, and a heavy level copies ~6,500 records a frame.
+#ifndef __SWITCH__
   uint8_t ps_tex_fetch[32], ps_tex_dim[32], vs_tex_fetch[32], vs_tex_dim[32];
   LswGpuSamplerBinding ps_smp[32], vs_smp[32];
+#endif
   uint32_t ps_writes_depth;   // the pixel shader writes depth (viewport depth range, as lsw_gpu_prepare)
   // Predicated-tiling repeat recorded as a copy (Switch walk-time tile skipping): 1 + index of the tile-0 draw
   // whose data this record reuses; only viewport and scissor are this tile's own. 0 = an ordinary draw.
