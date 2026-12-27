@@ -32,6 +32,7 @@
 #include "lsw_gl_shader.h"
 #include "lsw_gpu_bridge.h"
 #include "lsw_spirv_glsl.h"
+#include "lsw_xlate_store.h"
 #define XXH_INLINE_ALL
 #include "third_party/xxhash/xxhash.h"
 extern uint64_t g_geom_swaps_pub;   // kernel_stubs.cpp: swaps seen ([SHADERNEW])
@@ -100,6 +101,16 @@ Bridge& bridge() {
       SpirvShaderTranslator::lsw_structured_loops = l && l[0] == '1';
     }
     b->translator = std::make_unique<SpirvShaderTranslator>(f, false, false, false);
+    {   // Kept translations are valid for the same translator sources (LSW_XLATE_SRC, CMakeLists.txt) and settings only.
+        // Bump kXlateRev when get_glsl below changes what it makes of the translator's output.
+        constexpr int kXlateRev = 1;
+        std::string id = LSW_XLATE_SRC ":" + std::to_string(kXlateRev) + ":" + std::to_string(sizeof(LswGlShaderUnit));
+        for (const char* n : {"LSWTCS_GLVIEWSWZ", "LSWTCS_GLFMZ", "LSWTCS_GLTEXBIAS", "LSWTCS_GLFWDCF", "LSWTCS_GLFWDLOOPS", "LSWTCS_GLPSPRECISE"}) {
+          const char* e = getenv(n);
+          id += ':'; id += e ? e : "-";
+        }
+        lsw_xlate_start(XXH3_64bits(id.data(), id.size()));
+    }
     b->vs_float.reserve(512 * 4);
     b->ps_float.reserve(512 * 4);
     return b;
@@ -206,14 +217,34 @@ const LswGlShader* get_glsl(SpirvShader& shader, uint64_t modification, LswGlSta
   // set holds the frame for its translate + SPIRV-Cross time (31 new shaders at a cutscene start = the 2 s of
   // 0 fps with the render thread idle). One [GLXLATE] summary per swap that translated anything, plus a line for
   // any single shader over 100 ms (the switch(pc) dispatcher shaders take 1-2 s each).
-  static uint64_t xl_swap = ~0ull; static unsigned xl_n = 0; static double xl_translate = 0, xl_cross = 0;
+  static uint64_t xl_swap = ~0ull; static unsigned xl_n = 0, xl_kept = 0; static double xl_translate = 0, xl_cross = 0, xl_kept_ms = 0;
   if (xl_swap != g_geom_swaps_pub) {
     if (xl_n) {
       printf("[GLXLATE] swap %llu: %u shader(s) translated on the CP thread, translate %.0f ms + cross %.0f ms\n",
              (unsigned long long)xl_swap, xl_n, xl_translate, xl_cross);
       fflush(stdout);
     }
-    xl_swap = g_geom_swaps_pub; xl_n = 0; xl_translate = 0; xl_cross = 0;
+    if (xl_kept) {
+      printf("[XLATE] swap %llu: %u shader(s) taken from the store in %.1f ms\n", (unsigned long long)xl_swap, xl_kept, xl_kept_ms);
+      fflush(stdout);
+    }
+    xl_swap = g_geom_swaps_pub; xl_n = 0; xl_translate = 0; xl_cross = 0; xl_kept = 0; xl_kept_ms = 0;
+  }
+  // Translated in an earlier session (xlate_store.cpp)? LSWTCS_XLATE=2 translates all the same and compares.
+  const int xmode = dump ? 0 : lsw_xlate_mode();
+  uint64_t uhash = 0;
+  std::unique_ptr<LswGlShader> kept;
+  if (xmode) {
+    const auto tk = std::chrono::steady_clock::now();
+    uhash = XXH3_64bits(shader.ucode_data().data(), size_t(shader.ucode_dword_count()) * 4u);
+    kept = std::make_unique<LswGlShader>();
+    if (!lsw_xlate_get(key, uhash, stage, *kept)) kept.reset();
+    else { ++xl_kept; xl_kept_ms += ms_since(tk); }
+    if (kept && xmode != 2) {
+      const LswGlShader* r = kept.get();
+      b.gl.emplace(key, std::move(kept));
+      return r;
+    }
   }
   auto t0 = std::chrono::steady_clock::now();
   const auto t_begin = t0;
@@ -285,6 +316,15 @@ const LswGlShader* get_glsl(SpirvShader& shader, uint64_t modification, LswGlSta
         u.sampler = {sb.fetch_constant, uint32_t(sb.mag_filter), uint32_t(sb.min_filter),
                      uint32_t(sb.mip_filter), uint32_t(sb.aniso_filter)};
         out->units.push_back(u);
+      }
+      out->tex_mask = shader.GetUsedTextureMaskAfterTranslation();
+      if (xmode && !kept) lsw_xlate_put(uhash, *out);
+      if (kept) {   // LSWTCS_XLATE=2
+        static unsigned same = 0, differ = 0;
+        const bool eq = kept->glsl == out->glsl && kept->tex_mask == out->tex_mask && kept->units.size() == out->units.size() &&
+                        (out->units.empty() || !std::memcmp(kept->units.data(), out->units.data(), out->units.size() * sizeof(LswGlShaderUnit)));
+        ++(eq ? same : differ);
+        if (!eq || same % 50 == 1) { printf("[XLATE] check %016llX %s | same %u, different %u\n", (unsigned long long)key, eq ? "same" : "DIFFERENT", same, differ); fflush(stdout); }
       }
     }
   }
@@ -617,7 +657,7 @@ static int prepare_resolved(const uint32_t* regs_in, SpirvShader* vs, SpirvShade
     sc.point_screen_diameter_to_ndc_radius[1] = 1.0f / std::max(viewport_info.xy_extent[1], uint32_t(1));
   }
   // Texture signs and host swizzles per used fetch constant (no image-view swizzle in GL here).
-  uint32_t used_tex = vs->GetUsedTextureMaskAfterTranslation() | (ps ? ps->GetUsedTextureMaskAfterTranslation() : 0);
+  uint32_t used_tex = vs_gl->tex_mask | (ps ? ps_gl->tex_mask : 0);   // not the shader's own: a kept translation never ran
   uint32_t ti;
   while (xe::bit_scan_forward(used_tex, &ti)) {
     used_tex = xe::clear_lowest_bit(used_tex);

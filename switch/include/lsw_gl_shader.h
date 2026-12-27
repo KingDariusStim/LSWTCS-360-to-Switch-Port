@@ -24,6 +24,7 @@ struct LswGlShader {
   uint64_t key;
   std::string glsl;
   std::vector<LswGlShaderUnit> units;
+  uint32_t tex_mask = 0;   // fetch constants the shader samples (SpirvShader::GetUsedTextureMaskAfterTranslation)
   uint32_t gl = 0;   // GL shader object (render thread); kLswGlFailed if it did not compile
 };
 enum : uint32_t { kLswGlFailed = 0xFFFFFFFFu };

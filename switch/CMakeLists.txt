@@ -176,6 +176,18 @@ target_include_directories(lsw_spirv PRIVATE
     "${XENIA_ROOT}/src" "${XENIA_ROOT}" "${XENIA_ROOT}/third_party/fmt/include" "${XENIA_ROOT}/third_party"
     "${GLSLANG}" "${SPIRV_CROSS}" "${LSW_ROOT}/LSWTCSRuntime/include" "${LSW_GEN}")
 target_compile_definitions(lsw_spirv PRIVATE NDEBUG FMT_HEADER_ONLY __gnu_linux__)
+# Kept translations (xlate_store.cpp) belong to one version of the translator: hash of the sources that decide the GLSL.
+file(GLOB LSW_XLATE_FILES "${XG}/spirv_shader_translator*" "${XG}/spirv_builder.*" "${XG}/shader_translator.cc" "${XG}/shader.cc"
+    "${XG}/ucode.cc" "${XG}/ucode.h" "${SPIRV_CROSS}/spirv_*.cpp" "${SPIRV_CROSS}/spirv_*.hpp" "${GLSLANG}/SPIRV/SpvBuilder.cpp"
+    "${GLSLANG}/SPIRV/SpvPostProcess.cpp" "${GLSLANG}/SPIRV/InReadableOrder.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/source/lsw_spirv_glsl.cc")
+set(LSW_XLATE_ALL "")
+foreach(f IN LISTS LSW_XLATE_FILES)
+    file(SHA1 "${f}" h)
+    string(APPEND LSW_XLATE_ALL "${h}")
+endforeach()
+string(SHA1 LSW_XLATE_HASH "${LSW_XLATE_ALL}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${LSW_XLATE_FILES})
+set_source_files_properties(source/gl_bridge.cc PROPERTIES COMPILE_DEFINITIONS "LSW_XLATE_SRC=\"${LSW_XLATE_HASH}\"")
 target_compile_options(lsw_spirv PRIVATE ${LSW_ARCH_FLAGS} ${LSW_COMPAT} -O2 -g -w)
 
 # ---- runtime ------------------------------------------------------------------------------
@@ -184,7 +196,7 @@ add_executable(lswtcs
     "${RT}/main.cpp" "${RT}/kernel_stubs.cpp" "${RT}/gpu_ringbuf.cpp" "${RT}/native_lz2k.cpp" "${RT}/native_reverb.cpp"
     "${RT}/native_crt.cpp" "${RT}/native_tblfind.cpp" "${RT}/gameplay_companions.cpp" "${RT}/lsw_net_host.cpp"
     source/platform_switch.cpp source/win32_switch.cpp source/null_backends.cpp source/linux_shim.cpp
-    source/gl_backend.cpp source/nv_cache.cpp source/mesa_shim.cpp source/bo_guard.cpp source/audio_switch.cpp source/usb_link.cpp)
+    source/gl_backend.cpp source/nv_cache.cpp source/xlate_store.cpp source/mesa_shim.cpp source/bo_guard.cpp source/audio_switch.cpp source/usb_link.cpp)
 # The runtime's main() runs on a 16 MB thread started by platform_switch.cpp.
 set_source_files_properties("${RT}/main.cpp" PROPERTIES COMPILE_DEFINITIONS "main=lsw_runtime_main")
 target_include_directories(lswtcs PRIVATE

@@ -54,3 +54,12 @@ Ported from the LSW3 port (its playbook: PLAYBOOK_NATIVE_GPU_2026-12-26.md, loca
   1 % of the good ones; batches of 91-120 ms next to frames of 77-153 ms). It is redone after every launch: nvcache.bin and glprogs2 only
   hold what comes after it. SPIRV-Cross is 85 %; it makes 2 passes per shader (PC test, 77 shaders), so speeding it up gives < 2x. Options: a worker
   thread (objects appear a few frames late) or saving the translated text + unit list + used-texture masks (needs the user's OK: cache rule).
+
+## Kept translations (build lswtcs_xlate, CRC E357AB61, on the Switch since 23:4x; user chose this 12-26)
+- `switch/source/xlate_store.cpp`, `sdmc:/lswtcs/xlate.bin`: GLSL + texture units + used-texture mask per (ucode, modification), deflated (~5 KB each), read
+  into memory once at start-up, appended by a background thread. `LSWTCS_XLATE` 1 default, 0 off, 2 translate anyway and compare.
+  Records are tied to a hash of the translator's sources (LSW_XLATE_SRC, CMakeLists.txt) and settings; bump kXlateRev in gl_bridge.cc when
+  get_glsl itself changes the text. File cap 48 MB.
+- Emulator, negotiations_c: 101 checked, 0 different; second launch 0 shaders translated (before: 110, 2,985 ms, longest batch 803 ms),
+  95 taken from the store in 25 ms (longest 13.8 ms), picture right. `[XLATE] swap N: ...` = taken from the store, `[GLXLATE]` = translated.
+- Console: the first session fills the file and still hitches; judge from the second one. Owed: the user's verdict, hitches before / after.
