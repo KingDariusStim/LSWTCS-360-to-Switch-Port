@@ -7697,8 +7697,11 @@ PPC_FUNC(__imp__VdSwap) {
         static double  s_target_fps = 60.0;
         static bool    s_init       = false;
         static clock::time_point s_deadline;
+        static int      s_debt_ms = 16;
+        static unsigned s_paced = 0, s_late = 0, s_clamped = 0;
         if (!s_init) {
             s_init = true;
+            if (const char* e = getenv("LSWTCS_FPSCAP_DEBTMS")) { int d = atoi(e); s_debt_ms = d < 0 ? 0 : d > 50 ? 50 : d; }
             if (const char* e = getenv("LSWTCS_FPS_CAP")) { double v = atof(e); if (v >= 0) s_target_fps = v; }
 #ifdef _WIN32
             // Raise the scheduler timer resolution to 1ms so sleep_until below is
@@ -7735,9 +7738,20 @@ PPC_FUNC(__imp__VdSwap) {
                     while (clock::now() < s_deadline) { /* busy-wait the final sub-ms */ }
                 }
             } else {
-                // Ran long (guest-bound this frame) — resync the deadline so we
-                // don't accumulate debt and spiral into a catch-up burst.
-                s_deadline = now;
+                // Ran long. Keep the lateness as debt, at most LSWTCS_FPSCAP_DEBTMS (default 16 ms = one frame), so
+                // the next short frames make it up: starting the clock again at every late frame lost that time for
+                // good, and frames of 12-21 ms averaged 57 fps in the hub with the GPU at 15.7 ms (2026-12-26). The
+                // limit keeps a long stall from turning into a burst. 0 = the old resync; can be set live.
+                ++s_late;
+                const auto debt = std::chrono::milliseconds(s_debt_ms);
+                if (now - s_deadline > debt) { s_deadline = now - debt; ++s_clamped; }
+            }
+            if (++s_paced >= 300) {
+                const char* e = getenv("LSWTCS_FPSCAP_DEBTMS");
+                const int d = e ? atoi(e) : 16;
+                printf("[PACE] %u frames: %u late, %u of them beyond the %d ms debt limit\n", s_paced, s_late, s_clamped, s_debt_ms);
+                s_debt_ms = d < 0 ? 0 : d > 50 ? 50 : d;
+                s_paced = s_late = s_clamped = 0;
             }
         }
     }
