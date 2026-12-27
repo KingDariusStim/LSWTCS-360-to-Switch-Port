@@ -28,7 +28,9 @@ constexpr uint32_t kRegContextArrayAddress = 0x600, kRegKick = 0x650, kRegLock =
 
 uint8_t* g_xbase = nullptr;
 xe::Memory* g_mem = nullptr;
-xe::apu::XmaContext* g_ctx[kContextCount] = {};
+// Created when the game first allocates that index, then kept for reuse (2026-12-27). All 320 at start-up held 220 MB
+// (0.7 MB of ffmpeg state each) while the game has about 40 allocated at a time. Atomic: the worker scans the table.
+std::atomic<xe::apu::XmaContext*> g_ctx[kContextCount] = {};
 uint32_t g_first = 0;                 // guest VA of context 0
 bool g_used[kContextCount] = {};
 std::mutex g_alloc_mx;
@@ -46,13 +48,13 @@ void worker_main() {
     for (;;) {
         bool did = false;
         for (uint32_t i = 0; i < kContextCount; ++i)
-            if (g_ctx[i] && g_ctx[i]->is_enabled() && g_ctx[i]->Work()) { did = true; ++g_works; }
+            if (g_ctx[i] && g_ctx[i].load()->is_enabled() && g_ctx[i].load()->Work()) { did = true; ++g_works; }
         if (!did) WaitForSingleObject(g_work_event, 4);
         static DWORD last = GetTickCount();
         if (GetTickCount() - last >= 5000) {   // periodic activity report
             last = GetTickCount();
             uint32_t en = 0, al = 0;
-            for (uint32_t i = 0; i < kContextCount; ++i) if (g_ctx[i]) { en += g_ctx[i]->is_enabled(); al += g_ctx[i]->is_allocated(); }
+            for (uint32_t i = 0; i < kContextCount; ++i) if (g_ctx[i]) { en += g_ctx[i].load()->is_enabled(); al += g_ctx[i].load()->is_allocated(); }
             dbg_ram("[XMA] stat: kicks=%llu locks=%llu clears=%llu other=%llu works=%llu allocated=%u enabled=%u\n",
                     (unsigned long long)g_kicks.load(), (unsigned long long)g_locks.load(), (unsigned long long)g_clears.load(),
                     (unsigned long long)g_other.load(), (unsigned long long)g_works.load(), al, en);
@@ -74,11 +76,6 @@ extern "C" int lswtcs_xma_init(uint8_t* base, uint32_t ctx_va) {
     g_mem = new xe::Memory(base);
     g_first = ctx_va;
     memset(ppc_view_base[ctx_va >> 29] + ctx_va, 0, kContextCount * 64);  // folded (single-view)
-    for (uint32_t i = 0; i < kContextCount; ++i) {
-        auto* c = new xe::apu::XmaContextNew();
-        if (c->Setup(i, g_mem, ctx_va + i * 64)) { dbg_ram("[XMA] context %u setup FAILED\n", i); delete c; continue; }
-        g_ctx[i] = c;
-    }
     // Registers the game READS: ContextArrayAddress (lwbrx -> stored little-endian).
     uint32_t phys = ctx_va & 0x1FFFFFFFu;
     *reinterpret_cast<uint32_t*>(base + kMmioBase + kRegContextArrayAddress * 4) = phys;
@@ -92,8 +89,19 @@ extern "C" int lswtcs_xma_init(uint8_t* base, uint32_t ctx_va) {
 extern "C" uint32_t lswtcs_xma_alloc() {
     if (!g_mem) return 0;
     std::lock_guard<std::mutex> lk(g_alloc_mx);
-    for (uint32_t i = 0; i < kContextCount; ++i)
-        if (!g_used[i] && g_ctx[i]) { g_used[i] = true; g_ctx[i]->set_is_allocated(true); return g_first + i * 64; }
+    for (uint32_t i = 0; i < kContextCount; ++i) {
+        if (g_used[i]) continue;
+        xe::apu::XmaContext* c = g_ctx[i].load();
+        if (!c) {
+            auto* n = new xe::apu::XmaContextNew();
+            if (n->Setup(i, g_mem, g_first + i * 64)) { dbg_ram("[XMA] context %u setup FAILED\n", i); delete n; continue; }
+            g_ctx[i].store(c = n);
+            static uint32_t made = 0;
+            if (++made % 16 == 0) { printf("[XMA] %u decoder contexts created\n", made); fflush(stdout); }
+        }
+        g_used[i] = true; c->set_is_allocated(true);
+        return g_first + i * 64;
+    }
     return 0;
 }
 
@@ -101,7 +109,7 @@ extern "C" void lswtcs_xma_release(uint32_t ptr) {
     if (!g_mem || ptr < g_first || ptr >= g_first + kContextCount * 64) return;
     uint32_t i = (ptr - g_first) >> 6;
     std::lock_guard<std::mutex> lk(g_alloc_mx);
-    if (g_ctx[i]) g_ctx[i]->Release();
+    if (g_ctx[i]) g_ctx[i].load()->Release();
     g_used[i] = false;
 }
 
@@ -116,8 +124,8 @@ extern "C" void lswtcs_xma_mmio_store(uint8_t* base, uint32_t addr, uint32_t val
         while (v) {
             uint32_t id = id0 + std::countr_zero(v); v &= v - 1;
             if (id < kContextCount && g_ctx[id]) {
-                g_ctx[id]->Enable();
-                if (xma_sync() && g_ctx[id]->Work()) ++g_works;
+                g_ctx[id].load()->Enable();
+                if (xma_sync() && g_ctx[id].load()->Work()) ++g_works;
                 ++g_kicks;
             }
         }
@@ -129,14 +137,14 @@ extern "C" void lswtcs_xma_mmio_store(uint8_t* base, uint32_t addr, uint32_t val
         uint32_t id0 = (r - kRegLock) * 32, v = value;
         while (v) {
             uint32_t id = id0 + std::countr_zero(v); v &= v - 1;
-            if (id < kContextCount && g_ctx[id]) { g_ctx[id]->Disable(); g_ctx[id]->Block(false); }
+            if (id < kContextCount && g_ctx[id]) { g_ctx[id].load()->Disable(); g_ctx[id].load()->Block(false); }
         }
     } else if (r >= kRegClear && r < kRegClear + 10) {
         ++g_clears;
         uint32_t id0 = (r - kRegClear) * 32, v = value;
         while (v) {
             uint32_t id = id0 + std::countr_zero(v); v &= v - 1;
-            if (id < kContextCount && g_ctx[id]) g_ctx[id]->Clear();
+            if (id < kContextCount && g_ctx[id]) g_ctx[id].load()->Clear();
         }
     } else {
         ++g_other;

@@ -45,6 +45,11 @@
  * heap, 8 MB in the global cache (which lsw_span_map drains on a failed map anyway). ENABLE_ADAPTIVE_THREAD_CACHE only
  * keeps statistics in this rpmalloc version; it does not limit the caches. */
 #define LSW_THREAD_LARGE_CACHE_BYTES ((size_t)1 << 20)
+/* 2026-12-27: blocks above 7 x 64 KB (448 KB) take the "huge" path: one newlib block each, given back as soon as it is freed.
+ * As spans they stayed in the global cache under their exact size, and every level area brings new texture sizes: 17 areas
+ * in one run had 421 MB of freed blocks parked there when the arena hit its ceiling, and the drain then left 290 MB of
+ * holes in half-used 4 MB masters. newlib merges neighbours, so any later size can use the space. */
+#define LSW_LARGE_SPANS_MAX 7
 /* rpmalloc's own consistency checks (2026-12-24: a data abort inside _rpmalloc_allocate_large on a span pointer of 1
  * after the first byte-cap build; the checks name the first inconsistent cache instead). error_callback below. */
 #define ENABLE_ASSERTS 1

@@ -2347,7 +2347,11 @@ _rpmalloc_allocate(heap_t* heap, size_t size) {
 		return _rpmalloc_allocate_small(heap, size);
 	else if (size <= _memory_medium_size_limit)
 		return _rpmalloc_allocate_medium(heap, size);
+#ifdef LSW_LARGE_SPANS_MAX   /* LSWTCS: bigger blocks are mapped one by one and go back at once when freed (rpmalloc_switch.c) */
+	else if (size <= (LSW_LARGE_SPANS_MAX * _memory_span_size) - SPAN_HEADER_SIZE)
+#else
 	else if (size <= LARGE_SIZE_LIMIT)
+#endif
 		return _rpmalloc_allocate_large(heap, size);
 	return _rpmalloc_allocate_huge(heap, size);
 }
