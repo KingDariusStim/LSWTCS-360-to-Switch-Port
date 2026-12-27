@@ -38,3 +38,19 @@ Ported from the LSW3 port (its playbook: PLAYBOOK_NATIVE_GPU_2026-12-26.md, loca
 - Fix: `trigger_main` (usb_link.cpp) looks for the files once a second, the others read a flag. `LSWTCS_TRIGWATCH=0` = as before.
   Build `lswtcs_trig` (CRC 9C0DC095); emulator: screenshot and capture combo still work. Console: owed (count hitches with `cmd fstat`).
 - The crash fix's buffer growth was seen on the console: `[TEXTAREA] ... 1024 KB (rc 0), old one kept`, no errors.
+
+## Console results (12-26 23:09-23:33, build lswtcs_trig, stock settings otherwise)
+- **Compression (GLZCOMP + GLCOLORCOMP), `LSWTCS_GOTOLEVEL=endorbattle_a`, same build, off / on / on / off, seconds 25-60 after the load: 55.3 / 59.4 /
+  59.4 / 55.0 fps.** The "on" runs sit at the 60 fps cap, so the real gain may be larger. ~1,320 draws: NOT the 5,000+ draw part of the
+  level (43-44 fps), which is still to be measured. Hub, standing at one spot (309 draws, 60 fps): GPU 12.2 off, 12.4 ms on, i.e. nothing in a light scene.
+- ZCOMPTEST on the real chip: colour 0 and depth 0 wrong of 60. 36 surfaces, all rc 0, heap about +25-30 MB, 0 faults. Pictures not looked at
+  yet; no soak yet. Default stays off.
+- **`[GLSPAN]` reads too high when the GPU never idles**: it skips frames whose query is not ready, so spans cover more than one frame (27.2 ms
+  shown at 55 fps = 18.1 ms real, factor 1.5). With an idle gap > 0 it agrees with the fps. Use fps / swaps there.
+- The recorded walk to the Episode 6 door now misses every time (3 of 3): use GOTOLEVEL. title_to_hub.macro can miss too (8 s title wait).
+- **Trigger watcher**: slow card calls (> 45 ms) on the render / CP threads 12 -> 0, but the user still sees hitches. As playbook 5.3 already said, the SD card is
+  not the main cause.
+- **Hitch cause seen while the user walked in the hub: first-sight shader translation on the CP thread** (`[SHADERNEW]` in 21 % of the slow seconds,
+  1 % of the good ones; batches of 91-120 ms next to frames of 77-153 ms). It is redone after every launch: nvcache.bin and glprogs2 only
+  hold what comes after it. SPIRV-Cross is 85 %; it makes 2 passes per shader (PC test, 77 shaders), so speeding it up gives < 2x. Options: a worker
+  thread (objects appear a few frames late) or saving the translated text + unit list + used-texture masks (needs the user's OK: cache rule).
