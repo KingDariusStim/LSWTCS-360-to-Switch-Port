@@ -36,6 +36,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #ifndef LSW_DATA_DIR
 #define LSW_DATA_DIR "sdmc:/lswtcs"
@@ -303,6 +304,38 @@ void cmd_ls(const char* dir) {
     send_data(T_RESP, (const uint8_t*)out.data(), uint32_t(out.size()));
 }
 
+// rmold list | rmold delete: old game builds in the game's own folder, i.e. plain files named lswtcs_<something>.nro
+// (what a push renames the previous build to). lswtcs.nro itself and every other file never match. The only command
+// here that deletes; run it only when the user asks for it.
+void cmd_rmold(const char* mode) {
+    const bool del = mode && !strcmp(mode, "delete");
+    if (!del && (!mode || strcmp(mode, "list") != 0)) { resp("usage: rmold list | rmold delete"); return; }
+    std::vector<std::string> names;
+    DIR* d = opendir(".");
+    if (!d) { resp("rmold: cannot open the folder (errno %d)", errno); return; }
+    while (dirent* de = readdir(d)) {
+        const size_t n = strlen(de->d_name);
+        if (n > 11 && !strncmp(de->d_name, "lswtcs_", 7) && !strcmp(de->d_name + n - 4, ".nro")) names.push_back(de->d_name);
+    }
+    closedir(d);
+    unsigned count = 0, failed = 0;
+    unsigned long long bytes = 0;
+    std::string out;
+    for (const std::string& n : names) {
+        struct stat st{};
+        if (stat(n.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        const bool ok = !del || unlink(n.c_str()) == 0;
+        if (ok) { ++count; bytes += (unsigned long long)st.st_size; } else ++failed;
+        out += ok ? (del ? "deleted " : "old build ") : "FAILED ";
+        out += n + "\n";
+    }
+    char line[160];
+    snprintf(line, sizeof line, "rmold %s: %u files, %llu MB, %u failed\n", mode, count, bytes >> 20, failed);
+    out += line;
+    printf("[USB] %s", line);
+    send_data(T_RESP, (const uint8_t*)out.data(), uint32_t(out.size()));
+}
+
 void send_stat() {
     char line[1024];
     const int n = lsw_stats_line(line, sizeof line);
@@ -390,6 +423,8 @@ void handle_cmd(char* line) {
     } else if (!strcmp(line, "ls")) {
         log_sync();
         cmd_ls(arg);
+    } else if (!strcmp(line, "rmold")) {
+        cmd_rmold(arg);
     } else if (!strcmp(line, "touch")) {   // trigger files (sampleprof_reset, shot_now ...)
         if (!arg || !safe_name(arg)) { resp("touch: bad name"); }
         else if (FILE* t = fopen(arg, "wb")) { fclose(t); lsw_trigger_note(arg); resp("touch %s: ok", arg); }
