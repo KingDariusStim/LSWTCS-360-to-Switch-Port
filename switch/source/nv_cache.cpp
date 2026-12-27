@@ -5,7 +5,8 @@
 //   LSWTCS_NVCACHE_MINUS   store a shader only if generating it took at least this many microseconds (default 3000) ...
 //                          ... and at least twice the average read measured so far.
 // One append-only file: a 16-byte header, then records {magic, size, generate_us, 0, key[20], pad, hash} + data. Nothing is
-// deleted or truncated; a record cut off by a crash ends the scan and is overwritten by the next one stored.
+// deleted or truncated (nvcache_pre.bin, same format, is only read: programs made on the PC by tools/shader_tour.py for places
+// not visited yet, user decision 2026-12-27); a record cut off by a crash ends the scan and is overwritten by the next one stored.
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -21,7 +22,7 @@
 #include "xxhash.h"
 
 namespace {
-constexpr char kPath[] = "nvcache.bin";
+constexpr char kPath[] = "nvcache.bin", kPrePath[] = "nvcache_pre.bin";
 constexpr uint32_t kFileMagic = 0x434E534Cu, kFileVersion = 1, kRecMagic = 0x524E534Cu;   // "LSNC", "LSNR"
 constexpr uint32_t kMaxBlob = 4u << 20;
 constexpr long kMaxFile = 256l << 20;
@@ -29,11 +30,13 @@ struct Rec { uint32_t magic, size, generate_us, zero; uint8_t key[20]; uint32_t 
 static_assert(sizeof(Rec) == 48);
 struct Key { uint64_t a, b; bool operator==(const Key& o) const { return a == o.a && b == o.b; } };
 struct KeyHash { size_t operator()(const Key& k) const { return size_t(k.a); } };
-struct Entry { long off; uint32_t size, generate_us; uint64_t hash; };
+struct Entry { long off; uint32_t size, generate_us; uint64_t hash; bool pre = false; };
 
 std::mutex g_mtx;
 std::unordered_map<Key, Entry, KeyHash> g_index;
 FILE* g_file = nullptr;
+FILE* g_pre = nullptr;   // nvcache_pre.bin
+uint64_t g_pre_reads = 0;
 long g_end = 0;
 bool g_init = false, g_on = false;
 uint32_t g_min_us = 3000;
@@ -45,6 +48,18 @@ uint64_t now_us() {
 }
 Key short_key(const uint8_t* k) { Key r; memcpy(&r, k, 16); return r; }
 
+// Records of an open file from its header on into the index (existing ones win); returns the end of the last whole one.
+long scan(FILE* f, long file_size, bool pre) {
+    long end = 16;
+    Rec r;
+    while (end + long(sizeof r) <= file_size && !fseek(f, end, SEEK_SET) && fread(&r, sizeof r, 1, f) == 1 &&
+           r.magic == kRecMagic && r.size && r.size <= kMaxBlob && end + long(sizeof r) + long(r.size) <= file_size) {
+        const Entry e{end + long(sizeof r), r.size, r.generate_us, r.hash, pre};
+        if (pre) g_index.emplace(short_key(r.key), e); else g_index[short_key(r.key)] = e;
+        end += long(sizeof r) + long(r.size);
+    }
+    return end;
+}
 void init_locked() {
     if (g_init) return;
     g_init = true;
@@ -66,13 +81,12 @@ void init_locked() {
             printf("[NVCACHE] %s has another format: left alone, off\n", kPath); fflush(stdout);
             fclose(g_file); g_file = nullptr; g_on = false; return;
         }
-        g_end = sizeof h;
-        Rec r;
-        while (g_end + long(sizeof r) <= st.st_size && !fseek(g_file, g_end, SEEK_SET) && fread(&r, sizeof r, 1, g_file) == 1 &&
-               r.magic == kRecMagic && r.size && r.size <= kMaxBlob && g_end + long(sizeof r) + long(r.size) <= st.st_size) {
-            g_index[short_key(r.key)] = Entry{g_end + long(sizeof r), r.size, r.generate_us, r.hash};
-            g_end += long(sizeof r) + long(r.size);
-        }
+        g_end = scan(g_file, st.st_size, false);
+    }
+    const size_t own = g_index.size();
+    if (stat(kPrePath, &st) == 0 && (g_pre = fopen(kPrePath, "rb"))) {
+        if (fread(h, sizeof h, 1, g_pre) == 1 && h[0] == kFileMagic && h[1] == kFileVersion) scan(g_pre, st.st_size, true);
+        printf("[NVCACHE] %s: %zu more shaders, %ld KB\n", kPrePath, g_index.size() - own, long(st.st_size) / 1024); fflush(stdout);
     }
     printf("[NVCACHE] on: %zu shaders, %ld KB, scanned in %llu ms; stored when generating takes >= %u us\n", g_index.size(), g_end / 1024,
            (unsigned long long)((now_us() - t0) / 1000), g_min_us);
@@ -104,15 +118,17 @@ extern "C" void* lsw_nvcache_get(const unsigned char key[20], unsigned* size) {
     const uint64_t t0 = now_us();
     void* p = malloc(e.size);
     if (!p) return nullptr;
-    if (fseek(g_file, e.off, SEEK_SET) || fread(p, 1, e.size, g_file) != e.size || XXH3_64bits(p, e.size) != e.hash) {
+    FILE* const f = e.pre ? g_pre : g_file;
+    if (fseek(f, e.off, SEEK_SET) || fread(p, 1, e.size, f) != e.size || XXH3_64bits(p, e.size) != e.hash) {
         free(p);
         ++g_bad;
-        clearerr(g_file);
+        clearerr(f);
         g_index.erase(it);   // generated again and appended as a new record
         return nullptr;
     }
     const uint64_t us = now_us() - t0;
     ++g_reads;
+    if (e.pre && (++g_pre_reads == 1 || g_pre_reads % 20 == 0)) { printf("[NVCACHE] %llu shader(s) made on the PC used\n", (unsigned long long)g_pre_reads); fflush(stdout); }
     g_read_us += us;
     if (us < e.generate_us) g_saved_us += e.generate_us - us; else ++g_slower;
     *size = e.size;

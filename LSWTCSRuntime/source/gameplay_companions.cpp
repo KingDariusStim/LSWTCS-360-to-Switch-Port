@@ -12,6 +12,8 @@
 //
 // LSWTCS_GOTOFREE=<character>,<character> makes the test jump a Free Play one with these two (the second is the computer's).
 // LSWTCS_GOTOLEVEL=<scene> (test only): from the hub, go straight to that scene with the game's own GoToNewLevel command.
+// LSWTCS_TOUR=<scene>,<scene>,... (test only, emulator): from the hub through all of them, LSWTCS_TOURSECS (default 20) game
+// seconds in each; "list" only prints the names of the game's level table. Fills the shader stores (tools/shader_tour.py).
 // [ALLY] lines log scene changes, swaps and companion kills.
 // Larger enemy crowds (1.5x duplicates) were here too and were dropped by the user the same day: see git history, d909174.
 #include "../../Convert 360/LSWTCS/output/ppc_context.h"
@@ -22,6 +24,8 @@
 #include <cstring>
 
 extern "C" void dbg_ram(const char* fmt, ...);
+extern "C" void lsw_scene_changed(const char* name);   // Switch: gl_backend.cpp
+extern "C" void lsw_level_soon(const char* scene);
 extern "C" PPC_FUNC(__imp__sub_82185DA8);   // hit
 extern "C" PPC_FUNC(__imp__sub_82180C08);   // per-frame character update
 extern PPC_FUNC(sub_823F39A8);          // Free Play: next / previous character (r3 character, r4 +1 / -1, r5 sound)
@@ -29,6 +33,8 @@ extern PPC_FUNC(sub_821AB820);          // script command GoToNewLevel (r6 argum
 extern PPC_FUNC(sub_82131040);          // test jump: Free Play character list (two characters, area)
 extern PPC_FUNC(sub_82429AD8);          // test jump: level record by name
 extern PPC_FUNC(sub_82420F78);          // network game running? (as script condition NetworkGameOnGoing, 0x82196FE8)
+
+extern uint64_t g_geom_swaps_pub;   // kernel_stubs.cpp: frames
 
 namespace {
 // To the RAM trace and to stdout (the USB link); play builds run without LSWTCS_TRACE.
@@ -79,9 +85,53 @@ void type_name(uint8_t* base, uint32_t o, char* out, size_t n) {
     const uint32_t r = PPC_LOAD_U32(t + 32);
     if (gptr(r)) gstr(base, PPC_LOAD_U32(r + id * 76 + 12), out, n);
 }
+constexpr uint32_t kLevelTable = 0x830BD344, kLevelCount = 0x830BD350;   // records of 304 bytes, name at +64 (sub_82429AD8)
+char g_tour_target[64] = "map";
+bool g_tour_seen = false;   // the scene came, if only as a cutscene (no character is updated in those)
+void tour_jump(PPCContext& ctx, uint8_t* base, const char* to) {
+    PPCContext c = ctx;
+    c.r1.u64 = (ctx.r1.u32 - 1024) & ~15u;
+    const uint32_t args = c.r1.u32 + 512, str = args + 16;
+    char a[80]; const int n = snprintf(a, sizeof a, "level=%s", to);
+    for (int i = 0; i <= n && i < 80; ++i) PPC_STORE_U8(str + i, uint8_t(a[i]));
+    PPC_STORE_U32(args, str);
+    c.r3.u64 = c.r4.u64 = c.r5.u64 = 0; c.r6.u64 = args; c.r7.u64 = 1; c.r8.u64 = 1;
+    sub_821AB820(c, base);
+}
+void tour(PPCContext& ctx, uint8_t* base) {
+    static const char* next = getenv("LSWTCS_TOUR");
+    static const uint32_t dwell = uint32_t(env_f("LSWTCS_TOURSECS", 20.0f) * 60.0f);
+    char (&target)[64] = g_tour_target;
+    static bool reached = true, listed = false, over = false;
+    static uint32_t in_target = 0, elsewhere = 0, last_swap = ~0u;
+    if (over || uint32_t(g_geom_swaps_pub) == last_swap) return;   // once a frame (called per character)
+    last_swap = uint32_t(g_geom_swaps_pub);
+    const uint32_t mgr = PPC_LOAD_U32(kLevelMgr), lvl = gptr(mgr) ? PPC_LOAD_U32(mgr + 296) : 0;
+    char s[64]; gstr(base, lvl ? lvl + 0x40 : 0, s, sizeof s);
+    if (!listed && int32_t(PPC_LOAD_U32(kLevelCount)) > 0) {
+        listed = true;
+        const uint32_t t = PPC_LOAD_U32(kLevelTable), n = PPC_LOAD_U32(kLevelCount);
+        ally_log("[TOUR] %u level records\n", n);
+        for (uint32_t i = 0; gptr(t) && i < n && i < 1000; ++i) {
+            char q[64]; gstr(base, t + i * 304 + 64, q, sizeof q);
+            ally_log("[TOUR] level %u %s\n", i, q);
+        }
+    }
+    if (!strcmp(s, target)) { reached = true; elsewhere = 0; if (++in_target < dwell) return; }
+    else if (++elsewhere < (reached || g_tour_seen ? 120u : 2400u)) return;       // the scene ended by itself, or never came
+    if (!reached && !g_tour_seen) ally_log("[TOUR] %s was not reached (in %s)\n", target, s);
+    if (!strcmp(next, "list") || !*next) { ally_log("[TOUR] end\n"); over = true; return; }
+    const char* e = strchr(next, ','); const size_t len = e ? size_t(e - next) : strlen(next);
+    snprintf(target, sizeof target, "%.*s", int(len), next);
+    next += len + (e ? 1 : 0);
+    in_target = elsewhere = 0; reached = g_tour_seen = false;
+    ally_log("[TOUR] going to %s\n", target);
+    tour_jump(ctx, base, target);
+}
 void goto_level(PPCContext& ctx, uint8_t* base) {
     static const char* const to = getenv("LSWTCS_GOTOLEVEL");
     static int frames = 0;
+    if (getenv("LSWTCS_TOUR")) { tour(ctx, base); return; }
     if (!to || !*to || frames > 240) return;
     const uint32_t mgr = PPC_LOAD_U32(kLevelMgr), lvl = gptr(mgr) ? PPC_LOAD_U32(mgr + 296) : 0;
     char s[64]; gstr(base, lvl ? lvl + 0x40 : 0, s, sizeof s);
@@ -207,6 +257,21 @@ void scene_log(uint8_t* base) {
     ally_log("[ALLY] scene '%s'%s\n", s, PPC_LOAD_U32(kFreePlay) ? ", free play" : "");
 }
 }  // namespace
+
+// At every swap (kernel_stubs.cpp): the level manager names the next scene before it is loaded, long before a character is updated.
+extern "C" void lsw_scene_poll(uint8_t* base) {
+#ifdef __SWITCH__
+    static uint32_t last = 0;
+    const uint32_t mgr = PPC_LOAD_U32(kLevelMgr), lvl = gptr(mgr) ? PPC_LOAD_U32(mgr + 296) : 0;
+    if (lvl == last) return;
+    last = lvl;
+    char s[64]; gstr(base, lvl ? lvl + 0x40 : 0, s, sizeof s);
+    printf("[SCENE] frame %llu: '%s'\n", (unsigned long long)g_geom_swaps_pub, s); fflush(stdout);
+    lsw_level_soon(s);
+    lsw_scene_changed(s);
+    g_tour_seen |= !strcmp(s, g_tour_target);
+#endif
+}
 
 PPC_FUNC(sub_82185DA8) {
     static const bool on = env_f("LSWTCS_ALLYDMG", 1.0f) != 0.0f;

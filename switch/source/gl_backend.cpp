@@ -25,6 +25,7 @@ extern "C" void lsw_usblink_flush_sd();     // usb_link.cpp: the log ring onto t
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <zlib.h>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -1042,6 +1043,42 @@ GLuint program(const LswGlShader* vs, const LswGlShader* ps, const LswGlShader* 
     return e.prog;
 }
 
+// Programs each scene draws with (LSWTCS_SCENEPROGS=1: [SCPROG] <scene> <content keys>, new ones every few seconds). The shader
+// tour collects them, so that a level's programs can be built while its title crawl runs.
+std::mutex g_scene_mtx;
+char g_scene_name[64] = "";                 // under g_scene_mtx
+std::atomic<uint32_t> g_scene_gen{0};
+bool scene_progs_on() { static const bool on = env_on("LSWTCS_SCENEPROGS", false); return on; }
+void scene_prog_note(GLuint p) {            // render thread, at every program change
+    static std::vector<uint32_t> seen;      // by GL program id: the scene it was last noted for
+    static std::vector<GLuint> fresh;
+    static uint32_t gen = 0;
+    static uint64_t t_out = 0;
+    static char name[64] = "";
+    const uint32_t g = g_scene_gen.load(std::memory_order_acquire);
+    const uint64_t now = gp_now();
+    if (!fresh.empty() && (g != gen || now - t_out > 3000000000ull)) {
+        std::string s;
+        size_t n = 0;
+        std::lock_guard<std::mutex> lk(g_prog_mtx);
+        for (GLuint q : fresh) {
+            auto it = g_prog_ckey_of.find(q);
+            if (it == g_prog_ckey_of.end()) continue;   // the port's own programs
+            char k[20]; snprintf(k, sizeof k, " %016llX", (unsigned long long)it->second);
+            s += k;
+            if (++n % 12 == 0) { printf("[SCPROG] %s%s\n", name, s.c_str()); s.clear(); }
+        }
+        if (!s.empty()) printf("[SCPROG] %s%s\n", name, s.c_str());
+        fflush(stdout);
+        fresh.clear();
+        t_out = now;
+    }
+    if (g != gen) { gen = g; std::lock_guard<std::mutex> lk(g_scene_mtx); memcpy(name, g_scene_name, sizeof name); }
+    if (!gen || !p) return;
+    if (seen.size() <= p) seen.resize(p + 256);
+    if (seen[p] != gen) { seen[p] = gen; fresh.push_back(p); }
+}
+
 // ---- DIAG: render-thread profile ----------------------------------------------------------------
 // Leaf stages of a replay (ns, render thread only). [GLSTALL] prints the split of one stalled replay,
 // [GLPROF] the average per replay every 60 replays. Draw calls include Mesa's validation, so a new
@@ -1603,7 +1640,7 @@ struct GlStateCache {
         swz.clear();
         key_valid = false;
     }
-    void use_program(GLuint p) { if (p != prog) { glUseProgram(p); prog = p; ++g_sc_changes[SC_PROG]; } }
+    void use_program(GLuint p) { if (p != prog) { if (scene_progs_on()) scene_prog_note(p); glUseProgram(p); prog = p; ++g_sc_changes[SC_PROG]; } }
     void bind_fbo(GLuint f) { if (f != fbo) { glBindFramebuffer(GL_FRAMEBUFFER, f); fbo = f; ++g_sc_changes[SC_FBO]; } }
     void bind_ubo(GLuint i, GLuint b, GLintptr off, GLsizeiptr size) {
         Ubo& u = ubo[i];
@@ -3891,6 +3928,102 @@ extern "C" void lsw_render_watchdog_poll() {
     watchdog_dump_threads(head);
     fflush(stdout);
 }
+// The programs of a whole level built while its title crawl runs (user idea 2026-12-27; LSWTCS_PRELOAD=0: off). progs_pre.bin
+// (tools/shader_tour.py + shader_pack.py) lists them; at the first scene of a level this thread hands those not built yet to the
+// compile workers, in front of what is left of the boot queue and behind anything a frame asks for. No GL here.
+// Not above LSWTCS_PRELOADMAXMB (default 2800) of heap in use: each program costs ~150 KB, the arena ends at ~2900 MB.
+std::mutex g_preload_mtx;
+std::condition_variable g_preload_cv;
+std::string g_preload_scene;                // under g_preload_mtx
+void level_preload_main() {
+    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 1u << 2);
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2D);
+    struct Prog { uint64_t key; uint32_t off, packed, vs, ps, gs, zero; };
+    struct Scene { char name[40]; uint32_t level; };
+    struct Level { uint32_t first, count; };
+    static_assert(sizeof(Prog) == 32 && sizeof(Scene) == 44);
+    FILE* f = fopen("progs_pre.bin", "rb");
+    uint32_t h[6] = {};
+    if (!f || fread(h, sizeof h, 1, f) != 1 || h[0] != 0x5050534Cu || h[1] != 1 || h[2] > 4096 || h[3] > 1024 || h[4] > 65536) {
+        printf("[PRELOAD] no usable progs_pre.bin: levels are not prepared ahead\n"); fflush(stdout);
+        if (f) fclose(f);
+        return;
+    }
+    std::vector<Scene> scenes(h[2]); std::vector<Level> levels(h[3]); std::vector<Prog> progs(h[4]);
+    bool ok = fread(scenes.data(), sizeof(Scene), h[2], f) == h[2] && fread(levels.data(), sizeof(Level), h[3], f) == h[3];
+    std::vector<uint32_t> list(ok && h[3] ? std::min<uint32_t>(levels.back().first + levels.back().count, 1u << 20) : 0);
+    ok = ok && fread(list.data(), 4, list.size(), f) == list.size() && fread(progs.data(), sizeof(Prog), h[4], f) == h[4];
+    printf("[PRELOAD] progs_pre.bin: %u levels, %u programs%s\n", h[3], h[4], ok ? "" : " (damaged: not used)"); fflush(stdout);
+    if (!ok) { fclose(f); return; }
+    const char* e = getenv("LSWTCS_PRELOADMAXMB");
+    const uint64_t max_used = uint64_t(e ? strtoul(e, nullptr, 0) : 2800ul) << 20;
+    int current = -1;
+    for (;;) {
+        std::string scene;
+        {
+            std::unique_lock<std::mutex> lk(g_preload_mtx);
+            g_preload_cv.wait(lk, [] { return !g_preload_scene.empty(); });
+            scene.swap(g_preload_scene);
+        }
+        int level = -1;
+        for (const Scene& s : scenes) if (!strncmp(s.name, scene.c_str(), sizeof s.name)) { level = int(s.level); break; }
+        if (level < 0 || level >= int(levels.size()) || level == current) continue;
+        current = level;
+        const uint64_t t0 = gp_now();
+        uint32_t there = 0, bad = 0, no_room = 0;
+        std::vector<uint64_t> mine;
+        for (uint32_t i = levels[level].first; i < levels[level].first + levels[level].count && i < list.size(); ++i) {
+            if (list[i] >= progs.size()) { ++bad; continue; }
+            const Prog& p = progs[list[i]];
+            { std::lock_guard<std::mutex> lk(g_prog_mtx); if (g_prog_entries.count(p.key)) { ++there; continue; } }
+            uint64_t arena, used, fr;
+            lsw_heap_stats(&arena, &used, &fr);
+            if (used > max_used) { ++no_room; continue; }
+            const uint64_t raw = uint64_t(p.vs) + p.ps + p.gs;
+            if (!p.vs || raw > (24u << 20) || p.packed > (24u << 20)) { ++bad; continue; }
+            std::vector<uint8_t> z(p.packed);
+            std::string t(size_t(raw), '\0');
+            uLongf n = uLongf(raw);
+            if (fseek(f, long(p.off), SEEK_SET) || fread(z.data(), 1, z.size(), f) != z.size() ||
+                uncompress(reinterpret_cast<Bytef*>(t.data()), &n, z.data(), z.size()) != Z_OK || n != raw) { ++bad; continue; }
+            ProgSources s{t.substr(0, p.vs), t.substr(p.vs, p.ps), t.substr(size_t(p.vs) + p.ps)};
+            const uint64_t ckey = program_cache_key(s);
+            std::lock_guard<std::mutex> lk(g_prog_mtx);
+            if (g_prog_entries.count(ckey)) { ++there; continue; }
+            g_prog_entries[ckey] = ProgEntry{};
+            g_prog_queue.emplace_front(ckey, std::move(s));
+            mine.push_back(ckey);
+            g_prog_cv.notify_one();
+        }
+        printf("[PRELOAD] %s: level of %u programs, %u there already, %zu to build, %u unreadable, %u left out (memory), read in %llu ms\n", scene.c_str(),
+               levels[level].count, there, mine.size(), bad, no_room, (unsigned long long)((gp_now() - t0) / 1000000));
+        fflush(stdout);
+        while (!mine.empty() && gp_now() - t0 < 120000000000ull) {
+            svcSleepThread(100000000ll);
+            std::lock_guard<std::mutex> lk(g_prog_mtx);
+            while (!mine.empty()) {
+                auto it = g_prog_entries.find(mine.back());
+                if (it != g_prog_entries.end() && it->second.state == kProgQueued) break;
+                mine.pop_back();
+            }
+        }
+        printf("[PRELOAD] %s: %s after %llu ms\n", scene.c_str(), mine.empty() ? "ready" : "NOT ready", (unsigned long long)((gp_now() - t0) / 1000000));
+        fflush(stdout);
+    }
+}
+extern "C" void lsw_level_soon(const char* scene) {   // gameplay_companions.cpp, guest thread, at the swap that first shows another scene
+    static const bool on = env_on("LSWTCS_PRELOAD", true);
+    if (!on || g_num_workers <= 0 || !*scene) return;
+    static const bool started = [] { std::thread(level_preload_main).detach(); return true; }();
+    (void)started;
+    { std::lock_guard<std::mutex> lk(g_preload_mtx); g_preload_scene = scene; }
+    g_preload_cv.notify_one();
+}
+extern "C" void lsw_scene_changed(const char* name) {   // gameplay_companions.cpp, guest thread
+    { std::lock_guard<std::mutex> lk(g_scene_mtx); snprintf(g_scene_name, sizeof g_scene_name, "%s", name); }
+    g_scene_gen.fetch_add(1, std::memory_order_release);
+}
+
 // Frame-time summary since the last reset (USB link `fstat [reset]`): percentiles from the 1 ms histogram.
 extern "C" int lsw_fstat_line(char* buf, int cap, int reset) {
     std::lock_guard<std::mutex> lk(g_ft_mtx);

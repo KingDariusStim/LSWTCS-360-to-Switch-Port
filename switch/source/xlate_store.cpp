@@ -5,6 +5,8 @@
 // new translations are deflated and appended by the same background thread. Append-only: nothing is deleted or truncated, a
 // record cut off by a crash ends the scan and is overwritten. Records carry a hash of the translator's sources and
 // settings (gl_bridge.cc): others are skipped.
+// xlate_pre.bin, same format, is only read: shaders converted on the PC (tools/shader_tour.py) for places not visited yet
+// (user decision 2026-12-27).
 #include <switch.h>
 #include <atomic>
 #include <cerrno>
@@ -26,14 +28,14 @@
 #include "xxhash.h"
 
 namespace {
-constexpr char kPath[] = "xlate.bin";
+constexpr char kPath[] = "xlate.bin", kPrePath[] = "xlate_pre.bin";
 constexpr uint32_t kFileMagic = 0x4C58534Cu, kFileVersion = 1, kRecMagic = 0x5258534Cu;   // "LSXL", "LSXR"
 constexpr long kMaxFile = 48l << 20;     // all of it is held in memory
 constexpr uint32_t kMaxRaw = 8u << 20;
 struct Rec { uint32_t magic, packed, raw, stage, units, tex_mask; uint64_t key, ucode, settings, hash; };
 static_assert(sizeof(Rec) == 56);
 static_assert(std::is_trivially_copyable_v<LswGlShaderUnit>);
-struct Entry { size_t off; Rec r; };
+struct Entry { size_t off; Rec r; bool pre = false; };
 struct Job { uint64_t ucode; LswGlShader s; };
 
 std::mutex g_mtx;
@@ -47,6 +49,20 @@ FILE* g_file = nullptr;                             // store thread
 long g_end = 0;
 
 uint64_t ms_now() { return armTicksToNs(armGetSystemTick()) / 1000000ull; }
+
+// Records in g_data[p, end) into the index (the console's own come first and win over the PC's); returns the end of the last one.
+size_t scan(size_t p, size_t end, bool pre, std::unordered_map<uint64_t, Entry>& index, size_t& skipped) {
+    Rec r;
+    while (p + sizeof r <= end) {
+        memcpy(&r, &g_data[p], sizeof r);
+        if (r.magic != kRecMagic || !r.packed || p + sizeof r + r.packed > end) break;
+        if (r.settings != g_settings) ++skipped;
+        else if (pre) index.emplace(r.key, Entry{p + sizeof r, r, true});
+        else index[r.key] = Entry{p + sizeof r, r};
+        p += sizeof r + r.packed;
+    }
+    return p;
+}
 
 void load() {
     const uint64_t t0 = ms_now();
@@ -70,15 +86,21 @@ void load() {
             printf("[XLATE] %s has another format: left alone, nothing kept\n", kPath); fflush(stdout);
             fclose(g_file); g_file = nullptr; g_data.clear(); return;
         }
-        size_t p = sizeof h;
-        Rec r;
-        while (p + sizeof r <= got) {
-            memcpy(&r, &g_data[p], sizeof r);
-            if (r.magic != kRecMagic || !r.packed || p + sizeof r + r.packed > got) break;
-            if (r.settings == g_settings) index[r.key] = Entry{p + sizeof r, r}; else ++skipped;
-            p += sizeof r + r.packed;
+        g_end = long(scan(sizeof h, got, false, index, skipped));
+    }
+    const size_t own = index.size();
+    if (FILE* f = fopen(kPrePath, "rb")) {   // behind the first file's bytes in memory
+        fseek(f, 0, SEEK_END); const long n = ftell(f); fseek(f, 0, SEEK_SET);
+        const size_t at = g_data.size();
+        if (n > long(sizeof h) && n <= kMaxFile) {
+            g_data.resize(at + size_t(n));
+            const size_t got = fread(&g_data[at], 1, size_t(n), f);
+            g_data.resize(at + got);
+            if (got >= sizeof h) memcpy(h, &g_data[at], sizeof h);
+            if (got >= sizeof h && h[0] == kFileMagic && h[1] == kFileVersion) scan(at + sizeof h, at + got, true, index, skipped);
         }
-        g_end = long(p);
+        fclose(f);
+        printf("[XLATE] %s: %zu more shaders, %ld KB\n", kPrePath, index.size() - own, n / 1024);
     }
     std::lock_guard<std::mutex> lk(g_mtx);
     g_index.swap(index);
@@ -160,6 +182,11 @@ bool lsw_xlate_get(uint64_t key, uint64_t ucode_hash, LswGlStage stage, LswGlSha
     out.units.resize(r.units);
     if (ub) memcpy(out.units.data(), raw.data(), ub);
     out.glsl.assign(raw, ub, std::string::npos);
+    if (e.pre) {
+        static std::atomic<unsigned> used{0};
+        const unsigned n_used = ++used;
+        if (n_used == 1 || n_used % 20 == 0) { printf("[XLATE] %u shader(s) converted on the PC used\n", n_used); fflush(stdout); }
+    }
     return true;
 }
 

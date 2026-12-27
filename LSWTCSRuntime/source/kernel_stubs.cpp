@@ -3915,6 +3915,7 @@ static void bufwatch_swap() {
         }
     }
 }
+extern "C" void lsw_scene_poll(uint8_t* base);   // gameplay_companions.cpp
 uint64_t g_geom_swaps_pub = 0;   // swap packets seen (all walkers)
 static void gpu_shm_carry_uploads(const LswGpuFrame& from, LswGpuFrame& to);
 // CP thread present (gl_backend.cpp on the Switch): wait for the previous swap's replay, post this one. Weak default:
@@ -7686,6 +7687,7 @@ PPC_FUNC(__imp__VdSwap) {
         }
     }
 
+    lsw_scene_poll(g_base);   // gameplay_companions.cpp: which scene comes next
     // ── Frame-rate limiter — lock to the Nintendo Switch Lite's 60 Hz display ──
     // Paces every frame to exactly 1/target_fps using an accumulating deadline
     // (smooth pacing, no drift). Hybrid sleep: coarse sleep to ~1ms before the
