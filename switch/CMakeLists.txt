@@ -184,7 +184,7 @@ add_executable(lswtcs
     "${RT}/main.cpp" "${RT}/kernel_stubs.cpp" "${RT}/gpu_ringbuf.cpp" "${RT}/native_lz2k.cpp" "${RT}/native_reverb.cpp"
     "${RT}/native_crt.cpp" "${RT}/native_tblfind.cpp" "${RT}/gameplay_companions.cpp" "${RT}/lsw_net_host.cpp"
     source/platform_switch.cpp source/win32_switch.cpp source/null_backends.cpp source/linux_shim.cpp
-    source/gl_backend.cpp source/nv_cache.cpp source/mesa_shim.cpp source/audio_switch.cpp source/usb_link.cpp)
+    source/gl_backend.cpp source/nv_cache.cpp source/mesa_shim.cpp source/bo_guard.cpp source/audio_switch.cpp source/usb_link.cpp)
 # The runtime's main() runs on a 16 MB thread started by platform_switch.cpp.
 set_source_files_properties("${RT}/main.cpp" PROPERTIES COMPILE_DEFINITIONS "main=lsw_runtime_main")
 target_include_directories(lswtcs PRIVATE
@@ -220,6 +220,9 @@ target_link_options(lswtcs PRIVATE
     -Wl,--wrap=svcCreateTransferMemory -Wl,--wrap=svcMapTransferMemory -Wl,--wrap=svcUnmapTransferMemory
     -Wl,--wrap=svcSendSyncRequest -Wl,--wrap=svcMapSharedMemory -Wl,--wrap=svcSetMemoryPermission
     -Wl,--wrap=nvIoctl -Wl,--wrap=nvIoctl2 -Wl,--wrap=nvIoctl3
+    # bo_guard.cpp: shader code buffer kept (driver crash), compressed surfaces, ZCULL save area
+    -Wl,--wrap=nouveau_bo_ref -Wl,--wrap=nouveau_bo_new -Wl,--wrap=cli_kref_get -Wl,--wrap=nvc0_screen_resize_text_area
+    -Wl,--wrap=memalign -Wl,--wrap=nvGpuChannelCreate
     -Wl,-Map=lswtcs.map ${LSW_GAME_LINK_FLAGS})
 # rpmalloc as the process allocator (third_party/rpmalloc/rpmalloc_switch.c): per-thread caches instead
 # of newlib's single malloc lock, which serialised parallel shader builds. -DLSW_RPMALLOC=OFF = newlib.

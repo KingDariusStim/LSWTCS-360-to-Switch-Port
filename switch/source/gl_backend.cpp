@@ -54,6 +54,7 @@ static bool nxmem_full() { static const int v = [] { const char* e = getenv("LSW
 extern uint8_t* g_base;
 void host_audio_hold(bool on);   // audio_switch.cpp: pause the device feed while programs build
 
+uint32_t lsw_zcomp_live();   // bo_guard.cpp
 namespace {
 
 constexpr uint32_t kSceneW = 1280, kSceneH = 720;
@@ -109,6 +110,41 @@ PFN_BufferStorage p_glBufferStorage = nullptr;   // GL 4.4 / ARB_buffer_storage 
 #define GL_DYNAMIC_STORAGE_BIT 0x0100
 #endif
 
+// LSWTCS_ZCOMPTEST=N (DIAG, default off): N rounds of create / clear / read back / delete of a colour and a depth target at
+// start-up, with LSWTCS_GLZCOMP=1: the compressed surfaces must give their memory back (bo_guard.cpp).
+void zcomp_selftest() {
+    const char* e = getenv("LSWTCS_ZCOMPTEST");
+    const int rounds = e ? atoi(e) : 0;
+    if (rounds <= 0) return;
+    const uint32_t before = lsw_zcomp_live(); uint32_t most = 0; int bad = 0, bad_z = 0;
+    for (int i = 0; i < rounds; ++i) {
+        const GLsizei w = 1280 >> (i % 3), h = 720 >> (i % 2);
+        GLuint t[2], f; glGenTextures(2, t); glGenFramebuffers(1, &f);
+        glBindTexture(GL_TEXTURE_2D, t[0]); glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
+        glBindTexture(GL_TEXTURE_2D, t[1]); glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH24_STENCIL8, w, h);
+        glBindFramebuffer(GL_FRAMEBUFFER, f);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t[0], 0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, t[1], 0);
+        const uint8_t want = uint8_t(i * 37 + 11); const float c[4] = {want / 255.f, 0.f, 1.f, 1.f};
+        glClearBufferfv(GL_COLOR, 0, c); glClearBufferfi(GL_DEPTH_STENCIL, 0, 0.5f, 0);
+        uint8_t px[4] = {}; float z = 0;
+        glReadPixels(w - 3, h - 3, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        glReadPixels(w / 2, h / 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &z);
+        const bool c_bad = px[0] != want || px[1] != 0 || px[2] != 255, z_bad = z < 0.499f || z > 0.501f;   // Eden reads depth as 0 with compression off too
+        bad += c_bad; bad_z += z_bad;
+        if (c_bad || z_bad) {
+            if (bad + bad_z <= 3) printf("[ZCOMPTEST] round %d (%dx%d): read %u %u %u %u, depth %.4f; wanted %u 0 255 255, 0.5\n", i, w, h, px[0], px[1], px[2], px[3], z, want);
+        }
+        most = std::max(most, lsw_zcomp_live());
+        glBindFramebuffer(GL_FRAMEBUFFER, 0); glDeleteFramebuffers(1, &f); glDeleteTextures(2, t);
+        glFinish();
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+    printf("[ZCOMPTEST] %d rounds: live compressed surfaces %u before, %u at most, %u after; wrong read-backs: colour %d, depth %d; GL error 0x%X\n",
+           rounds, before, most, lsw_zcomp_live(), bad, bad_z, glGetError());
+    fflush(stdout);
+}
+
 bool egl_init() {
     // Mesa's shader disk cache (switch-mesa rebuilt with it: switch/tools/build_mesa.sh): compiled
     // programs persist on the SD card, so a program is compiled once per console, not once per
@@ -123,6 +159,10 @@ bool egl_init() {
     // Console 2026-10-11 (Negotiations start, 921 MHz): frame p50 34.2 -> 27.9 ms, GPU 33.4 -> ~25.7 ms per frame,
     // picture and audio fine. LSWTCS_GLCBFLUSH=0 (or NVC0_CB_FLUSH_ON_WRITE=0 in env.txt) restores the old flushes.
     if (env_on("LSWTCS_GLCBFLUSH", true)) setenv("NVC0_CB_FLUSH_ON_WRITE", "1", 0);
+    // Graphics chip features nouveau leaves off (switch/mesa/mesa_zcull_edits.py, bo_guard.cpp; from the LSW3 port), default
+    // off. Colour compression only works together with LSWTCS_GLZCOMP=1 (128 KB pages).
+    if (env_on("LSWTCS_GLZCULL", false)) setenv("LSW_ZCULL", "1", 1);
+    if (env_on("LSWTCS_GLCOLORCOMP", false) && env_on("LSWTCS_GLZCOMP", false)) setenv("LSW_COLORCOMP", "1", 1);
     printf("[GL] eglGetDisplay...\n"); fflush(stdout);
     g_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (g_display == EGL_NO_DISPLAY) { printf("[GL] eglGetDisplay failed\n"); return false; }
@@ -179,6 +219,7 @@ bool egl_init() {
     glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &ubo_align);
     printf("[GL] glClipControl %s, max SSBO block %d MB, UBO offset alignment %d\n",
            p_glClipControl ? "available" : "MISSING (image will be flipped, depth halved)", ssbo_max >> 20, ubo_align);
+    zcomp_selftest();
     return true;
 }
 
