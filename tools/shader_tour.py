@@ -41,7 +41,11 @@ def main():
     def pad(lines):
         tmp = os.path.join(SD, 'pad_now.tmp')
         with open(tmp, 'w', newline='\n') as f: f.write('\n'.join('state %x %d %d 0 0 %d' % l for l in lines).replace('state ', '') + '\n')
-        os.replace(tmp, os.path.join(SD, 'pad_now')); time.sleep(sum(l[3] for l in lines) / 1000 + 0.1)
+        for _ in range(50):   # the game may have the last one open
+            try: os.replace(tmp, os.path.join(SD, 'pad_now')); break
+            except PermissionError: time.sleep(0.02)
+        time.sleep(sum(l[3] for l in lines) / 1000 + 0.1)
+    proc = None
     try:
         n = 0; hub = 0; missed = 0
         while time.time() < end:
@@ -91,6 +95,7 @@ def main():
                 missed += 1; say('the first scene never came')
             if hub >= 3 or missed >= 3: say('stopped: something is wrong'); break
     finally:
+        if proc and proc.poll() is None: proc.kill(); proc.wait()
         with open(envp, 'wb') as f: f.write(keep)
     for nme in ('xlate.bin', 'nvcache.bin'):
         p = os.path.join(SD, nme)

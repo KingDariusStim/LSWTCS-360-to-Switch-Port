@@ -63,3 +63,23 @@ Ported from the LSW3 port (its playbook: PLAYBOOK_NATIVE_GPU_2026-12-26.md, loca
 - Emulator, negotiations_c: 101 checked, 0 different; second launch 0 shaders translated (before: 110, 2,985 ms, longest batch 803 ms),
   95 taken from the store in 25 ms (longest 13.8 ms), picture right. `[XLATE] swap N: ...` = taken from the store, `[GLXLATE]` = translated.
 - Console: the first session fills the file and still hitches; judge from the second one. Owed: the user's verdict, hitches before / after.
+
+## Frame limiter (9b46fbe) and shaders made on the PC (982412c), 12-27, build lswtcs_preload (CRC 16E3FD45) on the Switch
+- **Limiter**: a late frame is made up (at most 16 ms, `LSWTCS_FPSCAP_DEBTMS`, 0 = old). Console: busy seconds 57.6 -> 58.8 fps average, seconds below
+  58 fps 68 % -> 19 %. No live on/off comparison at one spot yet.
+- **Sets**: `tools/shader_tour.py` walks the emulator through the level areas (`LSWTCS_TOUR`), `tools/shader_pack.py` packs xlate_pre.bin, nvcache_pre.bin
+  and progs_pre.bin (22 MB; 945 conversions, 1,037 driver shaders, 1,015 programs in 61 levels). Read-only on the SD; the console's own stores win.
+  Local copy: switch/builds_keep/shader_sets_20261227/ (derived from the game: never commit).
+- **Preload**: at the first scene of a level its programs go to the compile workers (`[PRELOAD]`, `LSWTCS_PRELOAD=0` off; none above
+  `LSWTCS_PRELOADMAXMB` = 2800 MB of heap in use). 2-7 s on the console for 9-30 programs.
+- **Trap: the tour's env must have the console's shader settings.** The first sets were collected without `LSWTCS_EARLYZ=1` (part of the pixel shader's
+  key): 62 shaders still converted live over six levels. Second sets, six other levels: 0. Six levels per run, no errors, heap at most 2839 MB.
+- Emulator check (`LSWTCS_XLATE=2`): 138 compared, 0 different. One damaged record in xlate_pre.bin fails its hash and is converted live.
+- The test jumps straight into a level, so temple_a began while its programs were still building: 20+ incomplete frames there ([GLWAIT] stops
+  printing at 20). Whether the crawl hides this in normal play is to be confirmed by playing.
+- `usblink.py put` cannot replace nvcache_pre.bin / progs_pre.bin while the game has them open ("cannot rename the old file"): start once with
+  `LSWTCS_NVCACHE=0` + `LSWTCS_PRELOAD=0`, put, restart.
+- Not covered: cutscenes toured one by one, Free Play characters, 8 levels without programs (bonus levels start without a player when jumped to).
+- **Open**: (1) eight new areas in one emulator session, podraces included, ran out of memory (3,120 MB; textures, render targets, freshly
+  compiled shaders; retake_a). Not seen on the console. (2) gungan_e hung once when jumped to from gungan_a: guest main thread looping
+  in sub_8230D168 (frees graphics resources at a level change); fine on the retry and in the first tour.
