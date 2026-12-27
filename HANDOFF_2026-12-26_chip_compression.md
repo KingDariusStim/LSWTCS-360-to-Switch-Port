@@ -29,3 +29,12 @@ Ported from the LSW3 port (its playbook: PLAYBOOK_NATIVE_GPU_2026-12-26.md, loca
 2. Ep 6 L3 by the recorded route, same build: off, on, on, off (depth only, then with colour). Compare GPU ms (`[GLSPAN]`), not only fps.
 3. Pictures: share of identical 2x2 blocks (blocky = ~99 %, right = 4-10 %), see-through effects, then a one-hour soak before any default.
 4. Idea: battery current in the log, to test the light-load power question. Nobody has measured it.
+
+## Hub hitches (same evening, build lswtcs_chip2 on the console)
+- Hub, standing, 32 s: 1,941 frames, 59.8 fps, p99 19 ms, two hitches (67 and 74 ms). GPU ~14.5 ms.
+- The SD card now and then takes 50-65 ms to answer (`[NXSVC]` worst). Harmless in the log flusher (thr#2), but the render thread (thr#7:
+  shot_now / resdump_now, ~4 opens a second) and the CP thread (thr#22: cptrace, cbpad, ... every 2 s) also asked the card about
+  trigger files; both hitches were in the same 5 s window as such a slow call. Strong match, two hitches only: not proven.
+- Fix: `trigger_main` (usb_link.cpp) looks for the files once a second, the others read a flag. `LSWTCS_TRIGWATCH=0` = as before.
+  Build `lswtcs_trig` (CRC 9C0DC095); emulator: screenshot and capture combo still work. Console: owed (count hitches with `cmd fstat`).
+- The crash fix's buffer growth was seen on the console: `[TEXTAREA] ... 1024 KB (rc 0), old one kept`, no errors.

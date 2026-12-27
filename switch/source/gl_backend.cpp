@@ -55,6 +55,7 @@ extern uint8_t* g_base;
 void host_audio_hold(bool on);   // audio_switch.cpp: pause the device feed while programs build
 
 uint32_t lsw_zcomp_live();   // bo_guard.cpp
+extern "C" int lsw_trigger_hint(const char* name);   // usb_link.cpp: trigger files are looked for on their own thread
 namespace {
 
 constexpr uint32_t kSceneW = 1280, kSceneH = 720;
@@ -2392,7 +2393,7 @@ PresentSrc replay() {
         if (g_cam_auto_capture) { g_cam_auto_capture = false; g_capture_frame = true; }   // frame_log: sudden camera turn
         if (g_replays >= next_check) {
             next_check = g_replays + 30;
-            if (FILE* t = fopen("shot_now", "rb")) { fclose(t); remove("shot_now"); g_capture_frame = true; }
+            if (FILE* t = lsw_trigger_hint("shot_now") ? fopen("shot_now", "rb") : nullptr) { fclose(t); remove("shot_now"); g_capture_frame = true; }
         }
         // LSWTCS_STALLSHOTS=1: capture a few replays right after a replay of 1 s or more (scene transitions).
         static const bool stall_shots = env_on("LSWTCS_STALLSHOTS", false);
@@ -3051,7 +3052,7 @@ void maybe_resdump() {
     static const uint64_t dump_at = [] { const char* e = getenv("LSWTCS_RESDUMPAT"); return uint64_t(e ? atoll(e) : 0); }();
     if (!(dump_at && g_replays == dump_at)) {
         if (g_replays % 30) return;
-        FILE* t = fopen("resdump_now", "rb");
+        FILE* t = lsw_trigger_hint("resdump_now") ? fopen("resdump_now", "rb") : nullptr;
         if (!t) return;
         fclose(t);
         remove("resdump_now");

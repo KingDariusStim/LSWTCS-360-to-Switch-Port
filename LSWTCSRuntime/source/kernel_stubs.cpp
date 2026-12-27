@@ -3087,6 +3087,13 @@ PPC_FUNC(__imp__XMsgCancelIORequest)        { PPC_FUNC_PROLOGUE(); LSW_XSTUB_LOG
 #else
 #define LSW_TRIGGER_MS 250
 #endif
+// The Switch looks for the files on a thread of its own (usb_link.cpp): a busy SD card held the CP thread for 50 ms.
+#ifdef __SWITCH__
+extern "C" int lsw_trigger_hint(const char* name);
+#define LSW_TRIGGER_FILE(name) (lsw_trigger_hint(name) && GetFileAttributesA(name) != INVALID_FILE_ATTRIBUTES)
+#else
+#define LSW_TRIGGER_FILE(name) (GetFileAttributesA(name) != INVALID_FILE_ATTRIBUTES)
+#endif
 #define LSW_TRIGGER_DUE() ([] { static uint64_t next = 0; uint64_t now = GetTickCount64(); \
                                 if (now < next) return false; next = now + LSW_TRIGGER_MS; return true; }())
 
@@ -3566,7 +3573,7 @@ extern "C" uint32_t lsw_cb_skip_mask() {
 static int g_imlog_left = 0;
 static int g_imlog_left_fwd() { return g_imlog_left; }
 static void imlog_poll() {
-    if (LSW_TRIGGER_DUE() && GetFileAttributesA("imlog_now") != INVALID_FILE_ATTRIBUTES) { DeleteFileA("imlog_now"); g_imlog_left = 400; }
+    if (LSW_TRIGGER_DUE() && LSW_TRIGGER_FILE("imlog_now")) { DeleteFileA("imlog_now"); g_imlog_left = 400; }
 }
 // DIAG LSWTCS_UCWATCH=1: write-watch on vertex-shader microcode. Every VS IM_LOAD range gets its host
 // pages (physical views 0x80/0xA0/0xC0) made read-only; a vectored handler lets each write through via
@@ -3678,7 +3685,7 @@ static const UcfSig kUcfSigs[] = {
     {"VS_quad2d", 24, {0x30052003u, 0x00001200u, 0xC2000000u, 0x00001005u, 0x00001200u, 0xC4000000u, 0x00001006u, 0x00002200u, 0x00000000u, 0x1DF81000u, 0x00393A88u, 0x00000006u, 0x05F80000u, 0x4006060Au, 0x00000306u, 0xC80F803Eu, 0x00000000u, 0xC2010100u, 0xC90F8000u, 0x00000000u, 0x81002800u, 0x00000000u, 0x00000000u, 0x00000000u}},
 };
 static void ucfind_poll() {
-    if (!LSW_TRIGGER_DUE() || GetFileAttributesA("ucfind_now") == INVALID_FILE_ATTRIBUTES) return;
+    if (!LSW_TRIGGER_DUE() || !LSW_TRIGGER_FILE("ucfind_now")) return;
     DeleteFileA("ucfind_now");
     for (const UcfSig& s : kUcfSigs) {
         int hits = 0;
@@ -3699,7 +3706,7 @@ static void ucfind_poll() {
 // "NOT BACKED ON SWITCH": Eden returns zeros there instead of faulting.
 static void memscan_poll() {
 #ifdef _WIN32
-    if (!LSW_TRIGGER_DUE() || GetFileAttributesA("memscan_now") == INVALID_FILE_ATTRIBUTES) return;
+    if (!LSW_TRIGGER_DUE() || !LSW_TRIGGER_FILE("memscan_now")) return;
     DeleteFileA("memscan_now");
     typedef union { struct { uint64_t Valid : 1; uint64_t rest : 63; }; uint64_t Flags; } WsBlock;
     typedef struct { void* VirtualAddress; WsBlock VirtualAttributes; } WsInfo;
@@ -5107,7 +5114,7 @@ static bool gpu_record_draw(uint32_t initiator, uint32_t dma_base, uint32_t dma_
     g_gpuprof[GP_RECORD] += gp_now() - gp0; g_gpuprof[GP_DRAWS] += rec;
     // Window: from a D3D clear (rect list, depth mode) to the next quad list. Printed only when that quad
     // list has 40 vertices (the title's "Press START" text); armed by file "pktwin_now".
-    if (LSW_TRIGGER_DUE() && GetFileAttributesA("pktwin_now") != INVALID_FILE_ATTRIBUTES) { DeleteFileA("pktwin_now"); g_pktwin_arm = 3; }
+    if (LSW_TRIGGER_DUE() && LSW_TRIGGER_FILE("pktwin_now")) { DeleteFileA("pktwin_now"); g_pktwin_arm = 3; }
     if (g_pktwin_arm > 0 && (initiator & 0x3F) == 8 && edram_mode == 5) { g_pktwin = 600; g_pktwin_buf.clear(); }
     else if ((initiator & 0x3F) == 13 && g_pktwin > 0) {
         if ((initiator >> 16) == 40) {
@@ -5541,7 +5548,7 @@ static bool gpu_record_draw_impl(uint32_t initiator, uint32_t dma_base, uint32_t
     // 3 = wrap within the VS's 256 (c[256+k] = c[k]). DIAG: file "cbpad" in the working dir cycles
     // 1 -> 2 -> 3 -> 0 live (checked every 4096 draws), logged as [CBPAD].
     static int cbpad = -1; if (cbpad < 0) { const char* e = getenv("LSWTCS_CBPAD"); cbpad = e ? atoi(e) : 2; }
-    { if (LSW_TRIGGER_DUE() && GetFileAttributesA("cbpad") != INVALID_FILE_ATTRIBUTES) {
+    { if (LSW_TRIGGER_DUE() && LSW_TRIGGER_FILE("cbpad")) {
           DeleteFileA("cbpad"); cbpad = (cbpad + 1) & 3;
           static const char* const kNames[4] = {"OFF (no padding)", "PS constants", "zeros (Xenia)", "wrap mod 256"};
           printf("[CBPAD] mode %d: %s\n", cbpad, kNames[cbpad]); fflush(stdout);
@@ -7475,7 +7482,7 @@ PPC_FUNC(__imp__VdSwap) {
             t_vdswap_ns = lsw_cpev_now();
             cpev('V', count, PPC_LOAD_U32(0x7FC80714u), g_sched_id);
             cp_kick();   // LSWTCS_CPTHREAD=1: the CP thread walks and presents at the SWAP packet; no wait here
-            if (!g_cpev_on.load() && LSW_TRIGGER_DUE() && GetFileAttributesA("cptrace") != INVALID_FILE_ATTRIBUTES) {
+            if (!g_cpev_on.load() && LSW_TRIGGER_DUE() && LSW_TRIGGER_FILE("cptrace")) {
                 DeleteFileA("cptrace"); g_cpev_n.store(0); g_cpev_t0 = gp_now(); g_cpev_on.store(true);
                 printf("[CPTRACE] recording\n"); fflush(stdout);
             } else if (g_cpev_on.load() && gp_now() - g_cpev_t0 > 60000000ull) {
@@ -8762,7 +8769,7 @@ PPC_FUNC(__imp__XamInputGetState) {
         // each optionally ":N" = held for N input polls (default 8), then released for 8.
         struct Press { uint16_t buttons; int16_t lx, ly; uint32_t hold; };
         static std::vector<Press> q; static uint32_t qpos = 0, qtick = 0;
-        if (q.empty() && LSW_TRIGGER_DUE() && GetFileAttributesA("press_now") != INVALID_FILE_ATTRIBUTES) {
+        if (q.empty() && LSW_TRIGGER_DUE() && LSW_TRIGGER_FILE("press_now")) {
             FILE* f = fopen("press_now", "rb"); char w[32];
             static const struct { const char* name; uint16_t bit; int16_t lx, ly; } kB[] = {
                 {"up",0x0001,0,0},{"down",0x0002,0,0},{"left",0x0004,0,0},{"right",0x0008,0,0},{"start",0x0010,0,0},{"back",0x0020,0,0},

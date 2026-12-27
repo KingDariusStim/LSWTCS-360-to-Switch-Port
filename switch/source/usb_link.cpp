@@ -42,6 +42,7 @@
 #endif
 
 extern "C" int lsw_stats_line(char* buf, int cap);          // gl_backend.cpp
+extern "C" void lsw_trigger_note(const char* name);
 extern "C" int lsw_fstat_line(char* buf, int cap, int reset); // gl_backend.cpp: frame-time histogram since the last reset
 extern "C" void lsw_pad_inject(uint64_t buttons, int lx, int ly, int rx, int ry, int sticks, uint64_t ms);   // win32_switch.cpp
 extern "C" void lsw_thread_table_print(void);                // platform_switch.cpp
@@ -366,7 +367,7 @@ void handle_cmd(char* line) {
              (unsigned long long)(armTicksToNs(armGetSystemTick() - t0) / 1000000ull), (arg && !strcmp(arg, "reset")) ? ", counters reset" : "");
     } else if (!strcmp(line, "shot") || !strcmp(line, "resdump")) {
         const char* trig = !strcmp(line, "shot") ? "shot_now" : "resdump_now";
-        if (FILE* t = fopen(trig, "wb")) { fclose(t); resp("%s requested (next replay)", line); }
+        if (FILE* t = fopen(trig, "wb")) { fclose(t); lsw_trigger_note(trig); resp("%s requested (next replay)", line); }
         else resp("%s: cannot create %s", line, trig);
     } else if (!strcmp(line, "report")) {
         lsw_nxmem_report("usb", arg ? atoi(arg) : 1);
@@ -391,7 +392,7 @@ void handle_cmd(char* line) {
         cmd_ls(arg);
     } else if (!strcmp(line, "touch")) {   // trigger files (sampleprof_reset, shot_now ...)
         if (!arg || !safe_name(arg)) { resp("touch: bad name"); }
-        else if (FILE* t = fopen(arg, "wb")) { fclose(t); resp("touch %s: ok", arg); }
+        else if (FILE* t = fopen(arg, "wb")) { fclose(t); lsw_trigger_note(arg); resp("touch %s: ok", arg); }
         else resp("touch %s: failed (errno %d)", arg, errno);
     } else if (!strcmp(line, "grep")) {
         resp("grep: %u", arg ? ring_count(arg) : 0u);
@@ -493,7 +494,38 @@ void sync_main() {
     }
 }
 
+// Trigger files (shot_now, ...): only this thread asks the SD card whether they exist, once a second. The render and CP
+// threads used to stat / open them themselves, and a card that was busy (every 15-40 s an answer takes 50-65 ms, usually
+// behind the log's own write) held a frame: 67-74 ms hitches in the hub (2026-12-26). The flag is a hint: the reader still
+// opens the file itself. LSWTCS_TRIGWATCH=0: every reader asks the card as before.
+constexpr const char* kTriggers[] = {"shot_now", "resdump_now", "imlog_now", "ucfind_now", "memscan_now", "pktwin_now", "cbpad",
+                                     "cptrace", "press_now"};
+constexpr int kNumTriggers = int(sizeof kTriggers / sizeof kTriggers[0]);
+std::atomic<bool> g_trigger[kNumTriggers];
+bool trigwatch_on() { static const bool on = [] { const char* e = getenv("LSWTCS_TRIGWATCH"); return !(e && e[0] == '0'); }(); return on; }
+void trigger_main() {
+    pin(2, 0x2D);   // as the SD flusher
+    for (;;) {
+        for (int i = 0; i < kNumTriggers; ++i) {
+            struct stat st;
+            if (!g_trigger[i].load(std::memory_order_relaxed) && stat(kTriggers[i], &st) == 0) g_trigger[i].store(true, std::memory_order_release);
+        }
+        svcSleepThread(1000000000ll);
+    }
+}
+
 }  // namespace
+
+// 1: the trigger file `name` may exist (the caller checks and removes it); clears the hint.
+extern "C" int lsw_trigger_hint(const char* name) {
+    if (!trigwatch_on()) return 1;
+    for (int i = 0; i < kNumTriggers; ++i) if (!strcmp(name, kTriggers[i])) return g_trigger[i].load(std::memory_order_relaxed) && g_trigger[i].exchange(false);
+    return 1;   // not in the list: ask the card
+}
+// The program itself has just created `name`: no need to wait for the watcher.
+extern "C" void lsw_trigger_note(const char* name) {
+    for (int i = 0; i < kNumTriggers; ++i) if (!strcmp(name, kTriggers[i])) g_trigger[i].store(true, std::memory_order_release);
+}
 
 // env.txt is applied after the tee exists: peek at it for LSWTCS_SDLOG=0 (same directory as the log file).
 static bool sdlog_off(const char* sd_path) {
@@ -533,6 +565,7 @@ extern "C" void lsw_usblink_flush_sd() { log_sync(); }
 
 extern "C" void lsw_usblink_start() {
     std::thread(sync_main).detach();
+    if (trigwatch_on()) std::thread(trigger_main).detach();
     const char* e = getenv("LSWTCS_USBLINK");
     if (e && e[0] == '0') { printf("[USB] link off (LSWTCS_USBLINK=0)\n"); return; }
     g_t0 = armTicksToNs(armGetSystemTick());

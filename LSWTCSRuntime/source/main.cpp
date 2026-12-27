@@ -404,8 +404,13 @@ extern "C" void lsw_guest_dump() {
 // + (LSWTCS_CAPMEM, default on; =0 disables) the guest memory. Triggered by the Switch combo (win32_switch.cpp) or the
 // "capture" token of the press_now script (kernel_stubs.cpp), so it can be exercised in Eden / on the PC.
 extern "C" void lsw_ft_ring_dump();
+#ifdef __SWITCH__
+extern "C" void lsw_trigger_note(const char* name);
+#else
+static inline void lsw_trigger_note(const char*) {}
+#endif
 extern "C" void lsw_capture_request(const char* why) {
-    for (const char* n : {"shot_now", "resdump_now"}) if (FILE* t = fopen(n, "wb")) fclose(t);
+    for (const char* n : {"shot_now", "resdump_now"}) if (FILE* t = fopen(n, "wb")) { fclose(t); lsw_trigger_note(n); }
     printf("[CAPCOMBO] capture requested (%s)\n", why);
     fflush(stdout);
     lsw_ft_ring_dump();
