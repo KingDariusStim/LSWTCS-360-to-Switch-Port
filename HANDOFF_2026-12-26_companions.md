@@ -2,6 +2,11 @@
 
 Code: `LSWTCSRuntime/source/gameplay_companions.cpp` (Switch build: listed in `switch/CMakeLists.txt`). Build on the SD: `lswtcs_ally`.
 
+> **2026-12-26, about 20:00: the duplicate enemies are DROPPED** (user's decision after playing gungan_a with 29 extras). The code is
+> removed; last version with it: commit d909174, build `lswtcs_ally3`. What stays: companion damage and the Free Play droid swap.
+> Build without them: `lswtcs_ally4` (emulator: 2 companion kills in negotiations_c story, R2-D2 -> Darth Maul in negotiations_a Free Play).
+> Everything below about `LSWTCS_ENEMYMUL`, extras, rounding and the scene list is history.
+
 ## What it does
 - `LSWTCS_ALLYDMG` (default 1): a computer-controlled party member's hit on an enemy counts like a player's. The game's hit
   function `sub_82185DA8` (PC `0x438230`) zeroes the damage when flag 2 (computer attacker) is set and the target is no player;
