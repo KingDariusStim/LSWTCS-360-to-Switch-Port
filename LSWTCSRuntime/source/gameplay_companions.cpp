@@ -12,11 +12,15 @@
 //
 // LSWTCS_GOTOFREE=<character>,<character> makes the test jump a Free Play one with these two (the second is the computer's).
 // LSWTCS_GOTOLEVEL=<scene> (test only): from the hub, go straight to that scene with the game's own GoToNewLevel command.
+// LSWTCS_GOTOPOS=<scene>:x,y,z[,x,y,z] (test only, also live: usblink.py cmd set): stand here in that scene (first and second
+// party member; from a guest memory dump, character + 0x5C), once per new value, when the characters have been in the scene
+// for a second. From another area of the same level the game's own GoToNewLevel goes there first; elsewhere it waits.
 // LSWTCS_TOUR=<scene>,<scene>,... (test only, emulator): from the hub through all of them, LSWTCS_TOURSECS (default 20) game
 // seconds in each; "list" only prints the names of the game's level table. Fills the shader stores (tools/shader_tour.py).
 // [ALLY] lines log scene changes, swaps and companion kills.
 // Larger enemy crowds (1.5x duplicates) were here too and were dropped by the user the same day: see git history, d909174.
 #include "../../Convert 360/LSWTCS/output/ppc_context.h"
+#include <initializer_list>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -171,6 +175,51 @@ void goto_level(PPCContext& ctx, uint8_t* base) {
     sub_821AB820(c, base);
 }
 
+void goto_pos(PPCContext& ctx, uint8_t* base) {
+    static char now[128] = "", scene[64]; static float want[6]; static int n = 0, seen = 0, poll = 0; static bool asked = false;
+    if (++poll % 30 == 0) {                                    // a value set over the USB link counts from here on
+        const char* e = getenv("LSWTCS_GOTOPOS");
+        if (e && strncmp(e, now, sizeof now - 1)) {
+            snprintf(now, sizeof now, "%s", e);
+            const char* c = strchr(now, ':');
+            n = 0; seen = 0; asked = false;
+            if (c && size_t(c - now) < sizeof scene) {
+                memcpy(scene, now, size_t(c - now)); scene[c - now] = 0;
+                n = sscanf(c + 1, "%f,%f,%f,%f,%f,%f", want, want + 1, want + 2, want + 3, want + 4, want + 5) / 3;
+            }
+            ally_log("[ALLY] position request '%s': %d character(s)\n", now, n); fflush(stdout);
+        }
+    }
+    if (n <= 0) return;
+    const uint32_t mgr = PPC_LOAD_U32(kLevelMgr), lvl = gptr(mgr) ? PPC_LOAD_U32(mgr + 296) : 0, first = PPC_LOAD_U32(kParty);
+    char s[64]; gstr(base, lvl ? lvl + 0x40 : 0, s, sizeof s);
+    if (!gptr(first) || !active(base, first)) { seen = 0; return; }
+    if (strcmp(s, scene)) {
+        const char* us = strrchr(scene, '_');
+        const bool same_level = us && !strncmp(s, scene, size_t(us - scene) + 1);
+        seen = same_level && !asked ? seen + 1 : 0;
+        if (seen >= 120) { asked = true; seen = 0; ally_log("[ALLY] going from %s to %s\n", s, scene); fflush(stdout); tour_jump(ctx, base, scene); }
+        return;
+    }
+    if (++seen < 120) return;                                  // called once a frame
+    auto rd = [&](uint32_t a) { const uint32_t v = PPC_LOAD_U32(a); float f; memcpy(&f, &v, 4); return f; };
+    auto wr = [&](uint32_t a, float f) { uint32_t v; memcpy(&v, &f, 4); PPC_STORE_U32(a, v); };
+    for (int i = 0; i < n; ++i) {
+        const uint32_t o = PPC_LOAD_U32(kParty + 4 * i);
+        if (!gptr(o) || !active(base, o)) continue;
+        const float was[3] = {rd(o + 0x5C), rd(o + 0x60), rd(o + 0x64)};
+        // The position and what is kept next to it (last positions, centre, bounding box): all moved by the same distance.
+        for (uint32_t at : {0x5Cu, 0x80u, 0x8Cu, 0x98u, 0x178u, 0x184u, 0x190u, 0x19Cu, 0x1A8u, 0x1B4u, 0x1C0u, 0x1CCu}) {
+            const float v[3] = {rd(o + at), rd(o + at + 4), rd(o + at + 8)};
+            bool near_it = true;
+            for (int k = 0; k < 3; ++k) near_it &= v[k] - was[k] < 3.0f && was[k] - v[k] < 3.0f;
+            if (near_it) for (int k = 0; k < 3; ++k) wr(o + at + 4 * k, v[k] + want[3 * i + k] - was[k]);
+        }
+        ally_log("[ALLY] party %d moved from %.2f,%.2f,%.2f to %.2f,%.2f,%.2f\n", i, was[0], was[1], was[2], want[3 * i], want[3 * i + 1], want[3 * i + 2]);
+    }
+    n = 0;
+}
+
 bool network_game(PPCContext& ctx, uint8_t* base) {
     PPCContext c = ctx; c.r1.u64 = (ctx.r1.u32 - 512) & ~15u; c.r3.u64 = 0x830B79C0; c.r4.u64 = 1;
     sub_82420F78(c, base);
@@ -298,4 +347,5 @@ PPC_FUNC(sub_82180C08) {
     swap_frame(ctx, base);
     scene_log(base);
     goto_level(ctx, base);
+    goto_pos(ctx, base);
 }

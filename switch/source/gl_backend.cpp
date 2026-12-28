@@ -1127,6 +1127,7 @@ inline GLuint64 gpu_ticks_to_ns(GLuint64 t) { return t / 384 * 625 + t % 384 * 6
 // (no UBO rebinds after the first in a state epoch) / +TEX FROZEN (no texture, swizzle or sampler rebinds) / +STATE
 // FROZEN (no state block changes). Differences = GPU cost of each kind of per-draw change. Pictures wrong for one frame.
 bool g_gpuprof_nopix = false, g_gpuprof_novtx = false;
+uint64_t g_skip_ps = 0; bool g_skip_ps_read = false;   // LSWTCS_GLSKIPPS
 bool g_gpuprof_noubo = false, g_gpuprof_notex = false, g_gpuprof_nostate = false;
 bool g_blit_stamp = false;   // blit() stamps itself as GK_TEXSRC (set around texture_source)
 uint64_t g_gpuprof_verts = 0;
@@ -1602,6 +1603,133 @@ void apply_state(const LswGpuDrawRec& r, const DrawTarget& dt) {
         for (uint32_t i = 0; i < 4; ++i) { glDisablei(GL_BLEND, i); glColorMaski(i, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE); }
         glScissor(0, 0, GLsizei(dt.rt_w), GLsizei(dt.rt_h));
     }
+}
+
+// ---- soft smoke at reduced resolution (LSWTCS_GLSMOKE) --------------------------------------------
+// The game's soft particle program (haze, smoke, glows) stacks hundreds of large see-through sprites: in the Mos
+// Eisley cantina 6 such draws were 7.8 of 25.4 ms GPU time (Switch 2026-12-28; frame 27 -> 15 ms without them).
+// They only add light (SRC_ALPHA, ONE; no depth write), so their order does not matter, and the shader itself fades
+// them to nothing behind the scene (it samples the resolved depth), so they need no depth buffer. A run of them is
+// drawn into a small image, which is then added to the target.
+// LSWTCS_GLSMOKE: 0 = off, 1 = plain smooth enlargement, 2 = enlargement that respects depth edges (default).
+// LSWTCS_GLSMOKEDIV: 2 (default) or 4. Both live (cmd set).
+constexpr uint64_t kSmokePs = 0x769BC34FB5142480ull;
+int g_smoke_mode = 2, g_smoke_div = 2;
+struct SmokeBatch {
+    bool open = false;
+    GLuint fbo = 0, depth_tex = 0;   // the target it is added to; the depth texture the sprites fade against
+    int div = 2, x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    float za = 1, zb = 1;            // view depth ~ 1 / (za - depth * zb), from the program's own constants
+    uint32_t draws = 0;
+} g_smoke;
+HostTex g_smoke_tex;
+uint64_t g_smoke_draws = 0, g_smoke_runs = 0;
+
+bool smoke_eligible(const LswGpuDrawRec& r, const DrawTarget& dt, uint64_t ps_key) {
+    if (!g_smoke_mode || ps_key != kSmokePs) return false;
+    if (r.blendcontrol != 0x00000106u || dt.nrt != 1 || dt.msx != 1 || dt.msy != 1 || (r.color_mask & 7) != 7) return false;
+    if ((r.depthcontrol & 5) || !(r.depthcontrol & 2)) return false;   // stencil or depth write; or drawn over everything
+    if (r.cb_psf_size < 32 || !r.scissor[2] || !r.scissor[3]) return false;
+    const int d = g_smoke_div;
+    for (int i = 0; i < 4; ++i) { const int v = int(r.viewport[i]); if (float(v) != r.viewport[i] || v < 0 || v % d) return false; }
+    return r.viewport[2] > 0 && r.viewport[3] > 0 && r.viewport[0] + r.viewport[2] <= float(kSceneW) && r.viewport[1] + r.viewport[3] <= float(kSceneH);
+}
+// The record as drawn into the small image.
+void smoke_scale(LswGpuDrawRec& r, DrawTarget& dt, int d) {
+    for (int i = 0; i < 4; ++i) r.viewport[i] /= float(d);
+    const uint32_t x1 = std::min<uint32_t>(r.scissor[0] + r.scissor[2], kSceneW), y1 = std::min<uint32_t>(r.scissor[1] + r.scissor[3], kSceneH);
+    r.scissor[0] /= d; r.scissor[1] /= d;
+    r.scissor[2] = (x1 + d - 1) / d - std::min(r.scissor[0], x1 / d); r.scissor[3] = (y1 + d - 1) / d - std::min(r.scissor[1], y1 / d);
+    r.depthcontrol = 0;
+    dt.rt_w = kSceneW / d; dt.rt_h = kSceneH / d;
+}
+void smoke_flush() {   // adds the open run to its target
+    if (!g_smoke.open) return;
+    g_smoke.open = false;
+    // Two programs, no branches: one program with both ways behind a uniform drew nothing in Eden (2026-12-28).
+    static GLuint progs[2] = {}, smp = 0;
+    static GLint u_scale = -1, u_scale_e = -1, u_dv = -1, u_z = -1;
+    if (!smp) {
+        static const char* const kVs =
+            "#version 430\nvoid main() { vec2 t = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);\n"
+            "  gl_Position = vec4(t * 2.0 - 1.0, 0.0, 1.0); }\n";
+        static const char* const kFs[2] = {
+            "#version 430\nlayout(binding = 0) uniform sampler2DArray smoke;\nuniform vec2 scale;\nlayout(location = 0) out vec4 o;\n"
+            "void main() { o = vec4(texture(smoke, vec3(gl_FragCoord.xy * scale, 0.0)).rgb, 0.0); }\n",
+            "#version 430\nlayout(binding = 0) uniform sampler2DArray smoke;\nlayout(binding = 1) uniform sampler2DArray depth;\n"
+            "uniform vec2 scale;\nuniform float dv;\nuniform vec2 zk;\nlayout(location = 0) out vec4 o;\n"
+            "float vz(vec2 p) { return 1.0 / max(zk.x - texture(depth, vec3(p, 0.0)).x * zk.y, 1e-7); }\n"
+            "void main() {\n"
+            "  vec2 px = scale * dv;\n"                              // one small pixel, in 0..1
+            "  vec2 p = gl_FragCoord.xy / dv - 0.5; vec2 f = fract(p);\n"
+            "  vec2 a = (floor(p) + 0.5) * px;\n"                    // centre of the upper left small pixel
+            "  vec2 b = a + vec2(px.x, 0.0), c = a + vec2(0.0, px.y), d = a + px;\n"
+            "  vec2 h = scale * 0.5;\n"                              // the full-size texel its depth lookup lands on
+            "  float z = vz(gl_FragCoord.xy * scale);\n"
+            "  vec4 e = abs(vec4(vz(a + h), vz(b + h), vz(c + h), vz(d + h)) - z) / z;\n"
+            "  vec4 w = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y) + 0.001;\n"
+            "  w *= 1.0 / (0.02 + max(e - 0.03, vec4(0.0))); w /= dot(w, vec4(1.0));\n"   // up to 3 % apart = same surface
+            "  o = vec4(texture(smoke, vec3(a, 0.0)).rgb * w.x + texture(smoke, vec3(b, 0.0)).rgb * w.y\n"
+            "         + texture(smoke, vec3(c, 0.0)).rgb * w.z + texture(smoke, vec3(d, 0.0)).rgb * w.w, 0.0);\n}\n"};
+        for (int i = 0; i < 2; ++i) {
+            GLuint v = glCreateShader(GL_VERTEX_SHADER), f = glCreateShader(GL_FRAGMENT_SHADER);
+            glShaderSource(v, 1, &kVs, nullptr); glCompileShader(v);
+            glShaderSource(f, 1, &kFs[i], nullptr); glCompileShader(f);
+            const GLuint p = progs[i] = glCreateProgram();
+            glAttachShader(p, v); glAttachShader(p, f); glLinkProgram(p);
+            GLint ok = 0; glGetProgramiv(p, GL_LINK_STATUS, &ok);
+            if (!ok) { char log[512] = {}; glGetProgramInfoLog(p, sizeof log, nullptr, log); printf("[GLSMOKE] link %d failed: %s\n", i, log); fflush(stdout); }
+        }
+        u_scale = glGetUniformLocation(progs[0], "scale"); u_scale_e = glGetUniformLocation(progs[1], "scale");
+        u_dv = glGetUniformLocation(progs[1], "dv"); u_z = glGetUniformLocation(progs[1], "zk");
+        glGenSamplers(1, &smp);
+        glSamplerParameteri(smp, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glSamplerParameteri(smp, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glSamplerParameteri(smp, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glSamplerParameteri(smp, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    ++g_gl_epoch;
+    glBindFramebuffer(GL_FRAMEBUFFER, g_smoke.fbo);
+    const int edge = g_smoke_mode == 2 && g_smoke.depth_tex ? 1 : 0;
+    const GLuint prog = progs[edge];
+    glUseProgram(prog);
+    glUniform2f(edge ? u_scale_e : u_scale, 1.0f / float(kSceneW), 1.0f / float(kSceneH));
+    if (edge) { glUniform1f(u_dv, float(g_smoke.div)); glUniform2f(u_z, g_smoke.za, g_smoke.zb); }
+    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D_ARRAY, g_smoke.depth_tex); glBindSampler(1, 0);
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D_ARRAY, g_smoke_tex.tex); glBindSampler(0, smp);
+    glDisable(GL_DEPTH_TEST); glDisable(GL_STENCIL_TEST); glDisable(GL_CULL_FACE);
+    glDepthMask(GL_FALSE);
+    glEnablei(GL_BLEND, 0);
+    glBlendFuncSeparatei(0, GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
+    glBlendEquationSeparatei(0, GL_FUNC_ADD, GL_FUNC_ADD);
+    glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+    glEnable(GL_SCISSOR_TEST);
+    glViewport(0, 0, kSceneW, kSceneH);
+    glScissor(g_smoke.x0, g_smoke.y0, g_smoke.x1 - g_smoke.x0, g_smoke.y1 - g_smoke.y0);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    gpu_stamp(GK_PLAIN, prog, 0, 0, 3, kSceneW, kSceneH);
+    ++g_smoke_runs; g_smoke_draws += g_smoke.draws;
+    if (g_smoke_runs == 1 || g_smoke_runs % 3600 == 0) {
+        printf("[GLSMOKE] mode %d, 1/%d size: %llu runs, %llu draws\n", g_smoke_mode, g_smoke.div,
+               (unsigned long long)g_smoke_runs, (unsigned long long)g_smoke_draws);
+        fflush(stdout);
+    }
+}
+// Opens a run (or joins the open one) for an eligible draw; returns the framebuffer to draw into.
+GLuint smoke_begin(const LswGpuDrawRec& r, GLuint target_fbo, GLuint depth_tex, const float* psf) {
+    if (g_smoke.open && (g_smoke.fbo != target_fbo || g_smoke.depth_tex != depth_tex || g_smoke.div != g_smoke_div)) smoke_flush();
+    const int x0 = int(r.scissor[0]), y0 = int(r.scissor[1]);
+    const int x1 = std::min<int>(x0 + int(r.scissor[2]), kSceneW), y1 = std::min<int>(y0 + int(r.scissor[3]), kSceneH);
+    if (!g_smoke.open) {
+        const uint32_t w = kSceneW / g_smoke_div, h = kSceneH / g_smoke_div;
+        if (g_smoke_tex.w != w) { if (g_smoke_tex.tex) { forget_fbos_of(g_smoke_tex.tex); host_tex_free(g_smoke_tex); } g_smoke_tex = host_tex_create(w, h, kDxgiRGBA8); }
+        const float z[4] = {};
+        clear_color_tex(g_smoke_tex, z, nullptr);
+        g_smoke = SmokeBatch{true, target_fbo, depth_tex, g_smoke_div, x0, y0, x1, y1, psf[4], psf[3], 0};
+    } else {
+        g_smoke.x0 = std::min(g_smoke.x0, x0); g_smoke.y0 = std::min(g_smoke.y0, y0);
+        g_smoke.x1 = std::max(g_smoke.x1, x1); g_smoke.y1 = std::max(g_smoke.y1, y1);
+    }
+    ++g_smoke.draws;
+    return single_fbo(g_smoke_tex);
 }
 
 // Redundant-state cache of the draw loop (the PC's skip of unchanged root bindings, f7032ea / 8c092ce):
@@ -2472,7 +2600,19 @@ PresentSrc replay() {
     // (glBufferData) ran Eden out of GPU address space in the hub.
     arena_upload(f);
     {   // DIAG (LSWTCS_GLGPUPROF=N): GPU timestamps in every Nth replay (gpu_stamp / gpu_prof_finish)
-        static const uint64_t every = [] { const char* e = getenv("LSWTCS_GLGPUPROF"); return uint64_t(e ? atoi(e) : 0); }();
+        // Both read again every 60 replays: live over the USB link (cmd set). LSWTCS_GLSKIPPS=<pixel program key, hex>:
+        // its draws are left out (wrong picture), so [GLSPAN] before / after prices one effect.
+        static uint64_t every = 0;
+        if (g_replays % 60 == 0 || !g_skip_ps_read) {
+            const char* e = getenv("LSWTCS_GLGPUPROF"); every = uint64_t(e ? atoi(e) : 0);
+            const char* k = getenv("LSWTCS_GLSKIPPS"); const uint64_t key = k ? strtoull(k, nullptr, 16) : 0;
+            if (key != g_skip_ps) { g_skip_ps = key; printf("[GLSKIPPS] %016llX\n", (unsigned long long)key); fflush(stdout); }
+            const char* sm = getenv("LSWTCS_GLSMOKE"); int mode = sm ? atoi(sm) : 2;
+            if (mode == 9) mode = int(g_replays / 60) % 3;   // DIAG: each mode in turn, for pictures of one place
+            const char* sd = getenv("LSWTCS_GLSMOKEDIV"); const int div = sd && atoi(sd) == 4 ? 4 : 2;
+            if (mode != g_smoke_mode || div != g_smoke_div) { g_smoke_mode = mode; g_smoke_div = div; printf("[GLSMOKE] now mode %d, 1/%d size\n", mode, div); fflush(stdout); }
+            g_skip_ps_read = true;
+        }
         g_gpuprof_frame = every && (g_replays % every) == 0;
         static const int split = [] { const char* e = getenv("LSWTCS_GLGPUSPLIT"); return e ? atoi(e) : 0; }();
         static uint64_t samples = 0;
@@ -2628,6 +2768,7 @@ PresentSrc replay() {
             if ((++n % 1000) == 1) printf("[GLUNTILE] %llu walk-time tile copies outside an untiled group drawn\n", (unsigned long long)n);
         }
         if (r.kind == 1) {   // EDRAM resolve
+            smoke_flush();
             if (g_capture_frame)
                 printf("[GLDRAWCAP] #%u RESOLVE src=%u rect=%d,%d..%d,%d pitch=%u -> 0x%08X %ux%u at %d,%d tfmt=%u clr c%u d%u\n", draw_i, r.rs_src,
                        r.rs_rect[0], r.rs_rect[1], r.rs_rect[2], r.rs_rect[3], r.surf_info & 0x3FFF, r.rs_dest, r.rs_dest_pitch,
@@ -2664,6 +2805,7 @@ PresentSrc replay() {
         const auto* ps = static_cast<const LswGlShader*>(r.ps_dxbc);
         const auto* gs = static_cast<const LswGlShader*>(r.gs_dxbc);
         if (r.gs_type && !gs) { ++no_gs; continue; }
+        if (g_skip_ps && ps && ps->key == g_skip_ps) continue;   // DIAG
         GLuint prog = 0;
         if (vs) { RpScope rp(RP_PROGRAM); prog = program(vs, ps, gs); }
         if (!prog) { ++no_prog; continue; }
@@ -2678,6 +2820,8 @@ PresentSrc replay() {
         }
         // 3. Render targets (sample space for MSAA surfaces).
         DrawTarget dt;
+        LswGpuDrawRec smoke_rec;            // the record scaled to the small smoke image
+        const LswGpuDrawRec* state_rec = &r;   // the record the fixed-function state comes from
         const uint64_t t_rt = gp_now(), t_rt_in = g_rp_scoped;
         if (gpurt) {
             msaa_scale(r.surf_info, dt.msx, dt.msy);
@@ -2700,7 +2844,17 @@ PresentSrc replay() {
             Rt* drt = rt_depth(r.surf_info, r.depth_info);
             if (!drt || fail) { rp_close(RP_RT, t_rt, t_rt_in); ++no_rt; continue; }
             dt.nrt = nrt; dt.rt_w = drt->t.w; dt.rt_h = kRtH;
-            const GLuint fbo = draw_fbo(crts, nrt, drt);
+            GLuint fbo = draw_fbo(crts, nrt, drt);
+            if (ps && ut.act[rec_i] == UT_NONE && !r.tile_repeat && smoke_eligible(r, dt, ps->key)) {
+                GLuint depth_tex = 0;
+                for (const UnitBind& u : units) if (u.unit == 0 && u.target == GL_TEXTURE_2D_ARRAY) depth_tex = u.tex;
+                fbo = smoke_begin(r, fbo, depth_tex, reinterpret_cast<const float*>(f.arena.data() + r.cb_psf_off));
+                smoke_rec = r;
+                smoke_scale(smoke_rec, dt, g_smoke.div);
+                state_rec = &smoke_rec;
+            } else {
+                smoke_flush();
+            }
             g_sc.sync();
             g_sc.bind_fbo(fbo);
         } else {
@@ -2763,19 +2917,20 @@ PresentSrc replay() {
         rp_close(RP_BIND, t_bind, t_bind_in);
         {
             RpScope rp(RP_STATE);
+            const LswGpuDrawRec& sr = *state_rec;
             StateKey k;
             memset(&k, 0, sizeof k);   // padding too: compared with memcmp
             k.blend[0] = r.blendcontrol;
             for (int i = 1; i < 4; ++i) k.blend[i] = r.blend_mrt[i];
             k.color_mask = r.color_mask; k.has_ps = r.ps_dxbc != nullptr; k.ps_rt_mask = r.ps_rt_mask;
-            k.depthcontrol = r.depthcontrol; k.stencil_ref = r.stencil_ref; k.sc_mode_cntl = r.sc_mode_cntl;
+            k.depthcontrol = sr.depthcontrol; k.stencil_ref = r.stencil_ref; k.sc_mode_cntl = r.sc_mode_cntl;
             k.dbg = uint32_t(gl_dbg());
-            memcpy(k.viewport, r.viewport, sizeof k.viewport);
-            memcpy(k.scissor, r.scissor, sizeof k.scissor);
+            memcpy(k.viewport, sr.viewport, sizeof k.viewport);
+            memcpy(k.scissor, sr.scissor, sizeof k.scissor);
             k.dt = dt;
             // DIAG (GLGPUSPLIT=2, STATE FROZEN): only after a state-cache reset (a blit, clear or resolve changed GL state)
             if (!g_sc.key_valid || (!g_gpuprof_nostate && memcmp(&k, &g_sc.key, sizeof k) != 0)) {
-                apply_state(r, dt);
+                apply_state(sr, dt);
                 ++g_sc_changes[SC_STATE];
                 g_sc.key = k;
                 g_sc.key_valid = true;
@@ -2869,6 +3024,7 @@ PresentSrc replay() {
             ord_i += inst_n - 1; draw_i += inst_n - 1; drawn += inst_n - 1; by_gs[0] += inst_n - 1;
         }
     }
+    smoke_flush();
     rp_close(RP_LOOP, t_loop, t_loop_in);
     {   // [GLINST] per 300 replays
         static uint64_t n = 0, drawn_sum = 0, calls0 = 0, draws0 = 0, wait0 = 0;
