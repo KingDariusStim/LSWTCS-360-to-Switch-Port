@@ -50,7 +50,8 @@ extern "C" unsigned long lsw_rp_spin_sleeps;   // rpmalloc.c: allocator lock wai
 // [NXMEM] heap + GL cache sizes, then the [RPM] allocator breakdown (defined after the anonymous namespace).
 void lsw_nxmem_report(const char* why, int level);
 // LSWTCS_NXMEM=1: the periodic [NXMEM] line comes with the full [RPM] breakdown and thread table (bad_alloc hunts).
-static bool nxmem_full() { static const int v = [] { const char* e = getenv("LSWTCS_NXMEM"); return e && e[0] == '1'; }(); return v; }
+// =2 also prints every large call site instead of the top 16 (a slow leak of small-ish blocks sits below them).
+static int nxmem_level() { static const int v = [] { const char* e = getenv("LSWTCS_NXMEM"); return e && e[0] >= '1' && e[0] <= '2' ? e[0] - '0' : 0; }(); return v; }
 
 extern uint8_t* g_base;
 void host_audio_hold(bool on);   // audio_switch.cpp: pause the device feed while programs build
@@ -2934,7 +2935,7 @@ PresentSrc replay() {
                    g_prog_compiled - prog0, g_tex_created - tex0, split, (unsigned long long)((ml_ns - ml_ns0) / 1000000),
                    (unsigned long long)(ml_cont - ml_cont0), (unsigned long long)(ml_calls - ml_calls0));
             fflush(stdout);
-            lsw_nxmem_report("stall", nxmem_full() ? 1 : 0);   // heap right after a level load: the step vs the previous line is the load's cost
+            lsw_nxmem_report("stall", nxmem_level());   // heap right after a level load: the step vs the previous line is the load's cost
         }
     }
     if (gldiag_on() && (g_replays <= 5 || (g_replays % 120) == 0)) {
@@ -3791,7 +3792,7 @@ void render_thread_main() {
             // the line that keeps growing names the leak. One line by default: the full [RPM] breakdown + thread table
             // cost ~300 ms on the render thread every 600 swaps (one 30 fps second in every 14, USB stats 2026-12-20);
             // LSWTCS_NXMEM=1 restores it, and the USB link's `report 1` prints it on demand.
-            lsw_nxmem_report("swap", nxmem_full() ? 1 : 0);
+            lsw_nxmem_report("swap", nxmem_level());
             if (lsw_nvheap_stats) {
                 unsigned nodes, damaged, foreign; unsigned long checks;
                 lsw_nvheap_stats(&nodes, &checks, &damaged, &foreign);

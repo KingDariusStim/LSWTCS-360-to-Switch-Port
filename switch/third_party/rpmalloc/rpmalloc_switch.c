@@ -453,7 +453,7 @@ void lsw_rpmalloc_report(int level) {
             g_grp[g].bytes += e->size; ++g_grp[g].count;
         }
         lsw_big_unlock();
-        const int top = level >= 2 ? 40 : 16;
+        const int top = level >= 2 ? LSW_GRP_MAX : 16;
         for (int i = 0; i < top && i < groups; ++i) {
             int best = i;
             for (int j = i + 1; j < groups; ++j) if (g_grp[j].bytes > g_grp[best].bytes) best = j;

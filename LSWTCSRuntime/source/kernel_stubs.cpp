@@ -634,9 +634,18 @@ static HANDLE kobj_get(uint32_t id) {
     auto it = g_kobj_map.find(id);
     return (it != g_kobj_map.end()) ? it->second : nullptr;
 }
+static std::unordered_set<uint32_t> g_rah_ids;   // handles that own a read-ahead buffer (g_rah); under g_kobj_mutex
+static void rah_drop(uint32_t fd);
 static void kobj_close(uint32_t id) {
-    HANDLE h = nullptr;
-    { std::lock_guard<std::mutex> lk(g_kobj_mutex); auto it = g_kobj_map.find(id); if (it != g_kobj_map.end()) { h = it->second; g_kobj_map.erase(it); } }
+    HANDLE h = nullptr; bool has_rah = false;
+    {
+        std::lock_guard<std::mutex> lk(g_kobj_mutex);
+        auto it = g_kobj_map.find(id);
+        if (it != g_kobj_map.end()) { h = it->second; g_kobj_map.erase(it); has_rah = g_rah_ids.erase(id) != 0; }
+    }
+    // Before CloseHandle: waits for a read in progress on this file. Only files with a buffer take that lock, so
+    // closing an event never waits for the SD card.
+    if (has_rah) rah_drop(id);
     if (h) CloseHandle(h);
 }
 
@@ -658,14 +667,33 @@ static std::mutex                            g_rah_mutex;
 static std::unordered_map<uint32_t, FileRAH> g_rah;          // keyed by kobj fd
 static const uint32_t                        kRahSize = 65536;
 
+// The entry for an open handle (g_rah_mutex held), nullptr once the handle is closed. Until 2026-12-27 nothing removed
+// entries: handle ids are never reused, so every file ever opened kept its 64 KB (the title music reopens its file
+// about every 30 s: 12 MB an hour while idle on the title screen).
+static FileRAH* rah_get(uint32_t fd) {
+    auto it = g_rah.find(fd);
+    if (it != g_rah.end()) return &it->second;
+    {
+        std::lock_guard<std::mutex> lk(g_kobj_mutex);
+        if (!g_kobj_map.count(fd)) return nullptr;
+        g_rah_ids.insert(fd);
+    }
+    return &g_rah[fd];
+}
+static void rah_drop(uint32_t fd) {
+    std::lock_guard<std::mutex> lk(g_rah_mutex);
+    g_rah.erase(fd);
+}
+
 // Read `len` bytes for kobj `fd` into host `dst`. Position is `off` if has_off,
 // else the tracked current position. Advances current. Returns bytes read.
 static uint32_t host_file_read(uint32_t fd, uint8_t* dst, uint32_t len,
                                uint64_t off, bool has_off) {
-    HANDLE h = kobj_get(fd);
-    if (!h || h == INVALID_HANDLE_VALUE) return 0;
     std::lock_guard<std::mutex> lk(g_rah_mutex);
-    FileRAH& r = g_rah[fd];
+    FileRAH* const e = rah_get(fd);
+    HANDLE h = e ? kobj_get(fd) : nullptr;
+    if (!h || h == INVALID_HANDLE_VALUE) return 0;
+    FileRAH& r = *e;
     if (r.data.empty()) r.data.resize(kRahSize);
     uint64_t rp = has_off ? off : r.cur;
     uint32_t total = 0;
@@ -714,10 +742,11 @@ static bool host_file_tell(uint32_t fd, uint64_t* out_pos) {
 // that are not kobj handles are rejected (return -1) → caller uses FATX path.
 extern "C" int host_xfile_seek(uint32_t fd, int64_t offset, uint32_t whence, uint64_t* out_pos) {
     if (fd < 0xF0010000u) return -1;                 // not a kobj handle
-    HANDLE h = kobj_get(fd);
-    if (!h || h == INVALID_HANDLE_VALUE) return 0;
     std::lock_guard<std::mutex> lk(g_rah_mutex);
-    FileRAH& r = g_rah[fd];
+    FileRAH* const e = rah_get(fd);
+    HANDLE h = e ? kobj_get(fd) : nullptr;
+    if (!h || h == INVALID_HANDLE_VALUE) return 0;
+    FileRAH& r = *e;
     uint64_t newpos;
     if (whence == 0) {                               // SET
         newpos = (uint64_t)offset;
@@ -2208,7 +2237,10 @@ PPC_FUNC(__imp__NtWriteFile) {
     DWORD written = 0; BOOL ok;
     {
         std::lock_guard<std::mutex> lk(g_rah_mutex);
-        FileRAH& r = g_rah[handle];
+        FileRAH* const e = rah_get(handle);
+        h = e ? kobj_get(handle) : nullptr;
+        if (!h) { ctx.r3.u32 = 0xC0000008u; return; }   // closed by another thread meanwhile
+        FileRAH& r = *e;
         if (!has_off) pos = r.cur;
         LARGE_INTEGER li; li.QuadPart = (LONGLONG)pos;
         ok = SetFilePointerEx(h, li, nullptr, FILE_BEGIN) && WriteFile(h, lsw_host(buf_ptr), length, &written, nullptr);
@@ -8230,11 +8262,12 @@ PPC_FUNC(__imp__NtSetInformationFile) {
         uint64_t out = 0; host_xfile_seek(handle, (int64_t)pos, 0u, &out);
     } else if (cls == 20 && info && len >= 8) {   // FileEndOfFileInformation (save files set their size)
         uint64_t eof = ((uint64_t)PPC_LOAD_U32(info) << 32) | (uint64_t)PPC_LOAD_U32(info + 4);
-        if (HANDLE h = kobj_get(handle)) {
-            std::lock_guard<std::mutex> lk(g_rah_mutex);
+        std::lock_guard<std::mutex> lk(g_rah_mutex);
+        FileRAH* const e = rah_get(handle);
+        if (HANDLE h = e ? kobj_get(handle) : nullptr) {
             LARGE_INTEGER li; li.QuadPart = (LONGLONG)eof;
             if (SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) SetEndOfFile(h);
-            g_rah[handle].cache_len = 0;
+            e->cache_len = 0;
             dbg_ram("[SAVE] set EOF handle=0x%X -> %llu\n", handle, (unsigned long long)eof);
         }
     }
