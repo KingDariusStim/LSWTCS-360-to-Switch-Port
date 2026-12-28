@@ -28,6 +28,7 @@ extern int lsw_runtime_main();
 namespace {
 FILE* g_stdout_log;
 extern "C" FILE* lsw_usblink_stdout_tee(const char* sd_path);   // usb_link.cpp
+extern "C" void lsw_fps_share_connect();
 extern "C" void lsw_usblink_start();
 extern "C" void lsw_usblink_flush_sd();   // usb_link.cpp: the log ring onto the SD now (crash handler, exit)
 
@@ -884,6 +885,7 @@ extern "C" void lsw_switch_init() {
     setenv("GCOV_PREFIX", LSW_DATA_DIR, 0);
     setenv("GCOV_PREFIX_STRIP", "3", 0);
     load_env_file(LSW_DATA_DIR "/env.txt");
+    lsw_fps_share_connect();   // fps_share.cpp: Status Monitor overlay; needs sm: to itself, so before any other thread
     lsw_usblink_start();   // live log / stats / file transfer over the USB cable (LSWTCS_USBLINK=0 turns it off)
     runtime_selftest();
 }

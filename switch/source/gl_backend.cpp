@@ -56,6 +56,7 @@ static int nxmem_level() { static const int v = [] { const char* e = getenv("LSW
 extern uint8_t* g_base;
 void host_audio_hold(bool on);   // audio_switch.cpp: pause the device feed while programs build
 
+void lsw_fps_share_frame();   // fps_share.cpp
 uint32_t lsw_zcomp_live();   // bo_guard.cpp
 extern "C" int lsw_trigger_hint(const char* name);   // usb_link.cpp: trigger files are looked for on their own thread
 namespace {
@@ -3897,6 +3898,7 @@ void render_thread_main() {
                 for (;;) svcSleepThread(1000000000ull);
             }
             { RpScope rp(RP_SWAP); swapped = eglSwapBuffers(g_display, g_surface); }   // blocks for vsync
+            lsw_fps_share_frame();   // Status Monitor overlay (fps_share.cpp)
             span_end();
             if (cap_queue()) prev_frame = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
             if (!swapped) ++g_swap_fail;
