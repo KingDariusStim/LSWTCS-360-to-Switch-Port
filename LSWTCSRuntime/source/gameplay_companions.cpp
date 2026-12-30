@@ -33,6 +33,7 @@ extern "C" void lsw_level_soon(const char* scene);
 extern "C" PPC_FUNC(__imp__sub_82185DA8);   // hit
 extern "C" PPC_FUNC(__imp__sub_82180C08);   // per-frame character update
 extern PPC_FUNC(sub_823F39A8);          // Free Play: next / previous character (r3 character, r4 +1 / -1, r5 sound)
+extern PPC_FUNC(sub_82132CB0);          // (character, new type, old type, 1): what the Free Play change ends in
 extern PPC_FUNC(sub_821AB820);          // script command GoToNewLevel (r6 argument strings, r7 count, r8 first call)
 extern PPC_FUNC(sub_82131040);          // test jump: Free Play character list (two characters, area)
 extern PPC_FUNC(sub_82429AD8);          // test jump: level record by name
@@ -40,6 +41,7 @@ extern PPC_FUNC(sub_82420F78);          // network game running? (as script cond
 
 extern uint64_t g_geom_swaps_pub;   // kernel_stubs.cpp: frames
 
+void lsw_gizact_frame(PPCContext& ctx, uint8_t* base, const char* scene);   // main.cpp
 namespace {
 // To the RAM trace and to stdout (the USB link); play builds run without LSWTCS_TRACE.
 void ally_log(const char* fmt, ...) {
@@ -92,6 +94,32 @@ void type_name(uint8_t* base, uint32_t o, char* out, size_t n) {
 constexpr uint32_t kLevelTable = 0x830BD344, kLevelCount = 0x830BD350;   // records of 304 bytes, name at +64 (sub_82429AD8)
 char g_tour_target[64] = "map";
 bool g_tour_seen = false;   // the scene came, if only as a cutscene (no character is updated in those)
+// c: a context with a free stack; str: guest address of "level=<name>".
+void goto_free(const PPCContext& c, uint8_t* base, uint32_t str) {
+    if (const char* two = getenv("LSWTCS_GOTOFREE")) {         // what the Free Play menu does (sub_821F4868)
+        int id[2] = {-1, -1}; const char* q = two;
+        for (int k = 0; k < 2 && q; ++k) {
+            const char* e = strchr(q, ','); const size_t len = e ? size_t(e - q) : strlen(q);
+            const uint32_t rec = PPC_LOAD_U32(PPC_LOAD_U32(kCharTable) + 32);
+            for (int i = 0; i < 340; ++i) {
+                char n[48]; gstr(base, PPC_LOAD_U32(rec + i * 76 + 12), n, sizeof n);
+                if (strlen(n) == len && !strncmp(n, q, len)) { id[k] = i; break; }
+            }
+            q = e ? e + 1 : nullptr;
+        }
+        PPCContext f = c;
+        f.r3.u64 = str + 6; f.r4.u64 = 0;
+        sub_82429AD8(f, base);                                 // level record by name
+        const uint32_t rec = f.r3.u32;
+        ally_log("[ALLY] free play with %d and %d, level record %08X\n", id[0], id[1], rec);
+        if (gptr(rec) && id[0] >= 0 && id[1] >= 0) {
+            f = c;
+            f.r3.s64 = id[0]; f.r4.s64 = id[1]; f.r5.s64 = int8_t(PPC_LOAD_U8(rec + 163)); f.r6.s64 = -1; f.r7.u64 = 1;
+            sub_82131040(f, base);                             // builds the list of Free Play characters
+            PPC_STORE_U32(0x82F9FE38, 2); PPC_STORE_U32(kFreePlay, 1); PPC_STORE_U32(kFreePlay - 8, 1);
+        }
+    }
+}
 void tour_jump(PPCContext& ctx, uint8_t* base, const char* to) {
     PPCContext c = ctx;
     c.r1.u64 = (ctx.r1.u32 - 1024) & ~15u;
@@ -100,6 +128,9 @@ void tour_jump(PPCContext& ctx, uint8_t* base, const char* to) {
     for (int i = 0; i <= n && i < 80; ++i) PPC_STORE_U8(str + i, uint8_t(a[i]));
     PPC_STORE_U32(args, str);
     c.r3.u64 = c.r4.u64 = c.r5.u64 = 0; c.r6.u64 = args; c.r7.u64 = 1; c.r8.u64 = 1;
+    static bool once = false;                                  // tests: the first jump may start Free Play; later ones keep it
+    if (!once) goto_free(c, base, str);
+    once = true;
     sub_821AB820(c, base);
 }
 void tour(PPCContext& ctx, uint8_t* base) {
@@ -149,40 +180,18 @@ void goto_level(PPCContext& ctx, uint8_t* base) {
     PPC_STORE_U32(args, str);
     c.r3.u64 = c.r4.u64 = c.r5.u64 = 0; c.r6.u64 = args; c.r7.u64 = 1; c.r8.u64 = 1;
     ally_log("[ALLY] test jump to '%s'\n", to);
-    if (const char* two = getenv("LSWTCS_GOTOFREE")) {         // what the Free Play menu does (sub_821F4868)
-        int id[2] = {-1, -1}; const char* q = two;
-        for (int k = 0; k < 2 && q; ++k) {
-            const char* e = strchr(q, ','); const size_t len = e ? size_t(e - q) : strlen(q);
-            const uint32_t rec = PPC_LOAD_U32(PPC_LOAD_U32(kCharTable) + 32);
-            for (int i = 0; i < 340; ++i) {
-                char n[48]; gstr(base, PPC_LOAD_U32(rec + i * 76 + 12), n, sizeof n);
-                if (strlen(n) == len && !strncmp(n, q, len)) { id[k] = i; break; }
-            }
-            q = e ? e + 1 : nullptr;
-        }
-        PPCContext f = c;
-        f.r3.u64 = str + 6; f.r4.u64 = 0;
-        sub_82429AD8(f, base);                                 // level record by name
-        const uint32_t rec = f.r3.u32;
-        ally_log("[ALLY] free play with %d and %d, level record %08X\n", id[0], id[1], rec);
-        if (gptr(rec) && id[0] >= 0 && id[1] >= 0) {
-            f = c;
-            f.r3.s64 = id[0]; f.r4.s64 = id[1]; f.r5.s64 = int8_t(PPC_LOAD_U8(rec + 163)); f.r6.s64 = -1; f.r7.u64 = 1;
-            sub_82131040(f, base);                             // builds the list of Free Play characters
-            PPC_STORE_U32(0x82F9FE38, 2); PPC_STORE_U32(kFreePlay, 1); PPC_STORE_U32(kFreePlay - 8, 1);
-        }
-    }
+    goto_free(c, base, str);
     sub_821AB820(c, base);
 }
 
 void goto_pos(PPCContext& ctx, uint8_t* base) {
-    static char now[128] = "", scene[64]; static float want[6]; static int n = 0, seen = 0, poll = 0; static bool asked = false;
+    static char now[128] = "", scene[64]; static float want[6]; static int n = 0, seen = 0, poll = 0; static bool asked = false; static int hold = -1;
     if (++poll % 30 == 0) {                                    // a value set over the USB link counts from here on
         const char* e = getenv("LSWTCS_GOTOPOS");
         if (e && strncmp(e, now, sizeof now - 1)) {
             snprintf(now, sizeof now, "%s", e);
             const char* c = strchr(now, ':');
-            n = 0; seen = 0; asked = false;
+            n = 0; seen = 0; asked = false; hold = -1;
             if (c && size_t(c - now) < sizeof scene) {
                 memcpy(scene, now, size_t(c - now)); scene[c - now] = 0;
                 n = sscanf(c + 1, "%f,%f,%f,%f,%f,%f", want, want + 1, want + 2, want + 3, want + 4, want + 5) / 3;
@@ -190,9 +199,10 @@ void goto_pos(PPCContext& ctx, uint8_t* base) {
             ally_log("[ALLY] position request '%s': %d character(s)\n", now, n); fflush(stdout);
         }
     }
-    if (n <= 0) return;
     const uint32_t mgr = PPC_LOAD_U32(kLevelMgr), lvl = gptr(mgr) ? PPC_LOAD_U32(mgr + 296) : 0, first = PPC_LOAD_U32(kParty);
     char s[64]; gstr(base, lvl ? lvl + 0x40 : 0, s, sizeof s);
+    if (gptr(first) && active(base, first)) lsw_gizact_frame(ctx, base, s);
+    if (n <= 0) return;
     if (!gptr(first) || !active(base, first)) { seen = 0; return; }
     if (strcmp(s, scene)) {
         const char* us = strrchr(scene, '_');
@@ -202,6 +212,9 @@ void goto_pos(PPCContext& ctx, uint8_t* base) {
         return;
     }
     if (++seen < 120) return;                                  // called once a frame
+    // LSWTCS_GOTOHOLD=<frames>: kept there that long (a pickup in the air counts only once it has been on screen).
+    const bool begin = hold < 0;
+    if (begin) hold = int(env_f("LSWTCS_GOTOHOLD", 0.0f));
     auto rd = [&](uint32_t a) { const uint32_t v = PPC_LOAD_U32(a); float f; memcpy(&f, &v, 4); return f; };
     auto wr = [&](uint32_t a, float f) { uint32_t v; memcpy(&v, &f, 4); PPC_STORE_U32(a, v); };
     for (int i = 0; i < n; ++i) {
@@ -215,9 +228,23 @@ void goto_pos(PPCContext& ctx, uint8_t* base) {
             for (int k = 0; k < 3; ++k) near_it &= v[k] - was[k] < 3.0f && was[k] - v[k] < 3.0f;
             if (near_it) for (int k = 0; k < 3; ++k) wr(o + at + 4 * k, v[k] + want[3 * i + k] - was[k]);
         }
-        ally_log("[ALLY] party %d moved from %.2f,%.2f,%.2f to %.2f,%.2f,%.2f\n", i, was[0], was[1], was[2], want[3 * i], want[3 * i + 1], want[3 * i + 2]);
+        if (begin) ally_log("[ALLY] party %d moved from %.2f,%.2f,%.2f to %.2f,%.2f,%.2f\n", i, was[0], was[1], was[2], want[3 * i], want[3 * i + 1], want[3 * i + 2]);
     }
-    n = 0;
+    if (hold-- > 0) return;
+    n = 0; hold = -1;
+    if (const char* ty = getenv("LSWTCS_GOTOTYPE")) {          // test only: the first one becomes this character (a vehicle on a pad)
+        const uint32_t rec = PPC_LOAD_U32(PPC_LOAD_U32(kCharTable) + 32), o = PPC_LOAD_U32(kParty);
+        for (int i = 0; i < 340; ++i) {
+            char q[48]; gstr(base, PPC_LOAD_U32(rec + i * 76 + 12), q, sizeof q);
+            if (strcmp(q, ty)) continue;
+            PPCContext c = ctx; c.r1.u64 = (ctx.r1.u32 - 512) & ~15u;
+            c.r3.u64 = o; c.r4.s64 = i; c.r5.u64 = PPC_LOAD_U16(o + 4220); c.r6.u64 = 1;
+            sub_82132CB0(c, base);
+            type_name(base, o, q, sizeof q);
+            ally_log("[ALLY] party 0 is now %s, type flags %X\n", q, type_flags(base, o));
+            break;
+        }
+    }
 }
 
 bool network_game(PPCContext& ctx, uint8_t* base) {

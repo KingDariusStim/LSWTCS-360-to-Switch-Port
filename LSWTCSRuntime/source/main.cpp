@@ -267,6 +267,14 @@ static void objlog_name(uint32_t obj, char* out, size_t n) {   // a printable na
     if (k >= 3) { out[k] = 0; return; }
     snprintf(out, n, "[%08X %08X]", PPC_LOAD_U32(obj), PPC_LOAD_U32(obj + 4));
 }
+// LSWTCS_GIZACT=<scene>:<name> (live over the USB link, one shot, set a different string to fire again): activate that
+// object of the loaded level as an action node of the trigger network would, for a puzzle whose last step never fires.
+struct GizHandle { uint32_t obj; int cls; };
+static std::unordered_map<std::string, GizHandle> g_giz_seen;   // game thread only: latest handle per name
+static void giz_seen(int cls, uint32_t obj) {
+    char rn[32];
+    if (objlog_record_name(obj >= 0x80000000u && obj < 0x9FFFFF00u ? __builtin_bswap32(*reinterpret_cast<const uint32_t*>(g_base + obj)) : 0u, rn, sizeof rn)) g_giz_seen[rn] = {obj, cls};
+}
 template <int I> static void objq_hook(PPCContext& ctx, uint8_t* base) {
     extern uint64_t g_geom_swaps_pub;
     const uint32_t obj = ctx.r3.u32, want = ctx.r4.u32, flag = ctx.r5.u32;
@@ -290,6 +298,7 @@ template <int I> static void obja_hook(PPCContext& ctx, uint8_t* base) {
     auto la = last_arg.find(ctx.r3.u32);
     const bool repeat = la != last_arg.end() && la->second == ctx.r4.u32;
     last_arg[ctx.r3.u32] = ctx.r4.u32;
+    giz_seen(I, ctx.r3.u32);
     if (!repeat && ++n <= 20000) {
         char nm[64];
         objlog_name(ctx.r3.u32, nm, sizeof nm);
@@ -297,6 +306,44 @@ template <int I> static void obja_hook(PPCContext& ctx, uint8_t* base) {
                ctx.r4.u32, uint32_t(ctx.lr));
     }
     g_obja_orig[I](ctx, base);
+}
+extern PPC_FUNC(sub_82413DB0);
+void lsw_gizact_frame(PPCContext& ctx, uint8_t* base, const char* scene) {   // gameplay_companions.cpp, every frame, game thread
+    static std::string done; static int poll = 0; static uint32_t kits = 0;
+    if (const uint32_t n = PPC_LOAD_U32(0x830B6DBC); n != kits) {   // minikits collected in this run: 12-byte entries, name first
+        char nm[9] = "";
+        for (int i = 0; n && n <= 10 && i < 8; ++i) nm[i] = char(PPC_LOAD_U8(0x830C1880 + 12 * (n - 1) + i));
+        printf("[MINIKIT] %u -> %u in this run, last '%s' (%s)\n", kits, n, nm, scene); fflush(stdout);
+        kits = n;
+    }
+    static uint32_t watch = 0, watched = 0;
+    if (watch && (watched++ % 60) == 0) {                            // what became of it: the record's first 48 bytes
+        const uint32_t r = PPC_LOAD_U32(watch);
+        printf("[GIZACT] +%u:", watched - 1);
+        for (int i = 0; r >= 0x80000000u && r < 0x9FFFFF00u && i < 48; i += 4) printf(" %08X", PPC_LOAD_U32(r + i));
+        printf("\n"); fflush(stdout);
+        if (watched > 300) watch = 0;
+    }
+    if (++poll % 30) return;
+    const char* e = getenv("LSWTCS_GIZACT");
+    if (!e || done == e) return;
+    const char* c = strchr(e, ':');
+    if (!c) { done = e; return; }
+    if (strlen(scene) != size_t(c - e) || strncmp(scene, e, size_t(c - e))) return;   // waits for that area
+    auto it = g_giz_seen.find(c + 1);
+    char rn[32] = "";
+    if (it == g_giz_seen.end() || !g_obja_orig[it->second.cls] || !objlog_record_name(PPC_LOAD_U32(it->second.obj), rn, sizeof rn) ||
+        strcmp(rn, c + 1)) return;                                                   // not (or no longer) this area's object
+    done = e;
+    PPCContext k = ctx; k.r1.u64 = (ctx.r1.u32 - 512) & ~15u; k.r3.u64 = it->second.obj; k.r4.u64 = 1;
+    PPCFunc* const act = PPC_LOOKUP_FUNC(g_base, kObjAct[it->second.cls]);
+    act(k, base);   // through the hook: a later change by the network is logged
+    if (it->second.cls == 4) {                                       // pickups: shown (flag 0x20) is a call of its own, activated is 0x40
+        k = ctx; k.r1.u64 = (ctx.r1.u32 - 512) & ~15u; k.r3.u64 = it->second.obj; k.r4.u64 = 1;
+        sub_82413DB0(k, base);
+    }
+    watch = it->second.obj; watched = 0;
+    printf("[GIZACT] %s activated (class %d obj %08X)\n", e, it->second.cls, it->second.obj); fflush(stdout);
 }
 template <int... I> static void objlog_install_all(std::integer_sequence<int, I...>) {
     ((g_objq_orig[I] = PPC_LOOKUP_FUNC(g_base, kObjQuery[I]),

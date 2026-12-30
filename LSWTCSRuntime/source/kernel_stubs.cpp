@@ -3953,6 +3953,7 @@ static void gpu_shm_carry_uploads(const LswGpuFrame& from, LswGpuFrame& to);
 // CP thread present (gl_backend.cpp on the Switch): wait for the previous swap's replay, post this one. Weak default:
 // the platform has no asynchronous present, and cp_start refuses the CP thread.
 extern "C" __attribute__((weak)) int lsw_present_post_async(void) { return 0; }
+extern "C" __attribute__((weak)) void lsw_frame_slot_wait(void) {}
 static uint64_t g_null_draws_skipped = 0;   // draws dropped at record: no pixel shader, a VS that fetches / exports nothing, no depth write
 // CPU time (ns) each thread of the frame chain has consumed (platform_switch.cpp lsw_self_cpu_ns; 0 off Switch): sampled by the
 // thread itself; [GPUPROF] per frame prints the per-frame deltas next to the wall times (a wall >> cpu = the thread is descheduled).
@@ -3986,6 +3987,7 @@ static bool geom_swap_packet_do(uint32_t swap_fb, bool bump_frame) {
         g_gpu_frame_build.swap_fb = swap_fb;
         { extern float g_ft_last_game, g_ft_last_real; static uint64_t serial = 0;
           g_gpu_frame_build.game_ft = g_ft_last_game; g_gpu_frame_build.swap_real = g_ft_last_real; g_gpu_frame_build.serial = ++serial; }
+        if (t_cp_thread) { const uint64_t t0 = gp_now(); lsw_frame_slot_wait(); g_gpuprof[GP_RTWAIT] += gp_now() - t0; }
         std::lock_guard<std::mutex> lk(g_gpu_frame_mtx);   // the render thread takes present under it
         if (g_gpu_frame_ready) { ++g_frame_overwrites; gpu_shm_carry_uploads(g_gpu_frame_present, g_gpu_frame_build); }
         std::swap(g_gpu_frame_build, g_gpu_frame_present); g_gpu_frame_build.clear(); g_gpu_frame_ready = true; if (bump_frame) ++g_shm_frame; published = true; }

@@ -1,8 +1,8 @@
 // Current fps for Status Monitor (Ultrahand / Tesla overlay).
 //
 // The overlay reads fps from a block in SaltyNX's shared memory. SaltyNX fills it by hooking retail games' graphics
-// calls, which a homebrew NRO does not have, so the game writes the block itself: same layout, same arithmetic as
-// SaltyNX's NX-FPS-Common.hpp (PostFrame). Needs the SaltyNX sysmodule running; without it nothing happens.
+// calls, which a homebrew NRO does not have, so the game writes the block itself: same layout as SaltyNX's
+// NX-FPS-Common.hpp, with a shorter average. Needs the SaltyNX sysmodule running; without it nothing happens.
 // LSWTCS_FPSSHARE=0: off.
 #include <switch.h>
 #include <cstddef>
@@ -126,24 +126,28 @@ void lsw_fps_share_frame() {
     Block* const b = g_block;
     if (!b) return;
     static const uint64_t freq = armGetSystemTickFreq();
-    static uint64_t last = 0, second = 0;
-    static uint32_t avg = 0, frames = 0, slot = 0;
-    static uint8_t fps = 0;
+    // The overlay averages ticks[10] itself, so on its own it shows the last ten frames. LSWTCS_FPSWINDOW=<1..60> (live,
+    // default 5): every slot gets the mean of the last that many frames instead, so a slow frame shows up sooner and larger.
+    static uint64_t last = 0;
+    static uint32_t len[60], n = 0, window = 5, poll = 0;
     const uint64_t now = armGetSystemTick();
-    if (!last) { last = second = now; return; }
-    const uint32_t len = uint32_t(now - last);
+    if (!last) { last = now; return; }
+    len[n++ % 60] = uint32_t(now - last);
     last = now;
-    avg = avg ? uint32_t((9ull * avg + len) / 10) : len;
-    ++frames;
-    if (now - second >= freq) {
-        fps = uint8_t((frames * freq + (now - second) / 2) / (now - second));
-        frames = 0; second = now;
+    if (poll++ % 60 == 0) {            // a value set over the USB link counts from here on
+        const char* e = getenv("LSWTCS_FPSWINDOW");
+        const int v = e && *e ? atoi(e) : 5;
+        window = v < 1 ? 1 : v > 60 ? 60 : uint32_t(v);
     }
+    const uint32_t k = n < window ? n : window;
+    uint64_t sum = 0;
+    for (uint32_t i = 1; i <= k; ++i) sum += len[(n - i) % 60];
+    const uint32_t mean = uint32_t(sum / k);
+    const float fps = mean ? float(freq) / float(mean) : 0.0f;
     b->magic = kMagic;                 // SaltyNX wipes the memory when another title starts or ends
-    b->ticks[slot] = len;
-    slot = (slot + 1) % 10;
-    b->fps = fps;
-    b->fps_avg = avg ? float(freq) / float(avg) : 0.0f;
+    for (int i = 0; i < 10; ++i) b->ticks[i] = mean;
+    b->fps = fps > 253.0f ? 253 : uint8_t(fps + 0.5f);
+    b->fps_avg = fps;
     b->api = 2;
     b->render[0] = b->viewport[0] = Calls{1280, 720, 1};   // the RES line
     b->frame_number = b->frame_number + 1;

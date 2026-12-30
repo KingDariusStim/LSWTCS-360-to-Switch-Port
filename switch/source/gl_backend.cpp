@@ -1609,10 +1609,13 @@ void apply_state(const LswGpuDrawRec& r, const DrawTarget& dt) {
 // ---- soft smoke at reduced resolution (LSWTCS_GLSMOKE) --------------------------------------------
 // The game's soft particle program (haze, smoke, glows) stacks hundreds of large see-through sprites: in the Mos
 // Eisley cantina 6 such draws were 7.8 of 25.4 ms GPU time (Switch 2026-12-28; frame 27 -> 15 ms without them).
-// They only add light (SRC_ALPHA, ONE; no depth write), so their order does not matter, and the shader itself fades
-// them to nothing behind the scene (it samples the resolved depth), so they need no depth buffer. A run of them is
-// drawn into a small image, which is then added to the target.
-// LSWTCS_GLSMOKE: 0 = off, 1 = plain smooth enlargement, 2 = enlargement that respects depth edges (default).
+// Two kinds: adding light (SRC_ALPHA, ONE) and covering (SRC_ALPHA, ONE_MINUS_SRC_ALPHA: the gas in Cloud City Escape,
+// 2026-12-29). Neither writes depth, and the shader itself fades them to nothing behind the scene (it samples the
+// resolved depth), so they need no depth buffer. A run of them is drawn, in order, into a small image: rgb = the light
+// they add up to, alpha = the share of the background still seen through them (starts at 1; adding light leaves it
+// alone). The target then becomes rgb + alpha * target, the same result as drawing them one by one.
+// LSWTCS_GLSMOKE: 0 = off, 1 = plain smooth enlargement, 2 = enlargement that respects depth edges (default),
+// 3 = as 2 but only the kind that adds light (comparison).
 // LSWTCS_GLSMOKEDIV: 2 (default) or 4. Both live (cmd set).
 constexpr uint64_t kSmokePs = 0x769BC34FB5142480ull;
 int g_smoke_mode = 2, g_smoke_div = 2;
@@ -1628,7 +1631,8 @@ uint64_t g_smoke_draws = 0, g_smoke_runs = 0;
 
 bool smoke_eligible(const LswGpuDrawRec& r, const DrawTarget& dt, uint64_t ps_key) {
     if (!g_smoke_mode || ps_key != kSmokePs) return false;
-    if (r.blendcontrol != 0x00000106u || dt.nrt != 1 || dt.msx != 1 || dt.msy != 1 || (r.color_mask & 7) != 7) return false;
+    if (r.blendcontrol != 0x00000106u && (r.blendcontrol != 0x00000706u || g_smoke_mode == 3)) return false;
+    if (dt.nrt != 1 || dt.msx != 1 || dt.msy != 1 || (r.color_mask & 7) != 7) return false;
     if ((r.depthcontrol & 5) || !(r.depthcontrol & 2)) return false;   // stencil or depth write; or drawn over everything
     if (r.cb_psf_size < 32 || !r.scissor[2] || !r.scissor[3]) return false;
     const int d = g_smoke_div;
@@ -1642,6 +1646,8 @@ void smoke_scale(LswGpuDrawRec& r, DrawTarget& dt, int d) {
     r.scissor[0] /= d; r.scissor[1] /= d;
     r.scissor[2] = (x1 + d - 1) / d - std::min(r.scissor[0], x1 / d); r.scissor[3] = (y1 + d - 1) / d - std::min(r.scissor[1], y1 / d);
     r.depthcontrol = 0;
+    r.blendcontrol |= r.blendcontrol == 0x00000706u ? 0x07000000u : 0x01000000u;   // alpha: covering multiplies by 1 - a, light keeps it
+    r.color_mask |= 0xF;
     dt.rt_w = kSceneW / d; dt.rt_h = kSceneH / d;
 }
 void smoke_flush() {   // adds the open run to its target
@@ -1656,7 +1662,7 @@ void smoke_flush() {   // adds the open run to its target
             "  gl_Position = vec4(t * 2.0 - 1.0, 0.0, 1.0); }\n";
         static const char* const kFs[2] = {
             "#version 430\nlayout(binding = 0) uniform sampler2DArray smoke;\nuniform vec2 scale;\nlayout(location = 0) out vec4 o;\n"
-            "void main() { o = vec4(texture(smoke, vec3(gl_FragCoord.xy * scale, 0.0)).rgb, 0.0); }\n",
+            "void main() { o = vec4(texture(smoke, vec3(gl_FragCoord.xy * scale, 0.0))); }\n",
             "#version 430\nlayout(binding = 0) uniform sampler2DArray smoke;\nlayout(binding = 1) uniform sampler2DArray depth;\n"
             "uniform vec2 scale;\nuniform float dv;\nuniform vec2 zk;\nlayout(location = 0) out vec4 o;\n"
             "float vz(vec2 p) { return 1.0 / max(zk.x - texture(depth, vec3(p, 0.0)).x * zk.y, 1e-7); }\n"
@@ -1670,8 +1676,8 @@ void smoke_flush() {   // adds the open run to its target
             "  vec4 e = abs(vec4(vz(a + h), vz(b + h), vz(c + h), vz(d + h)) - z) / z;\n"
             "  vec4 w = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y) + 0.001;\n"
             "  w *= 1.0 / (0.02 + max(e - 0.03, vec4(0.0))); w /= dot(w, vec4(1.0));\n"   // up to 3 % apart = same surface
-            "  o = vec4(texture(smoke, vec3(a, 0.0)).rgb * w.x + texture(smoke, vec3(b, 0.0)).rgb * w.y\n"
-            "         + texture(smoke, vec3(c, 0.0)).rgb * w.z + texture(smoke, vec3(d, 0.0)).rgb * w.w, 0.0);\n}\n"};
+            "  o = texture(smoke, vec3(a, 0.0)) * w.x + texture(smoke, vec3(b, 0.0)) * w.y\n"
+            "    + texture(smoke, vec3(c, 0.0)) * w.z + texture(smoke, vec3(d, 0.0)) * w.w;\n}\n"};
         for (int i = 0; i < 2; ++i) {
             GLuint v = glCreateShader(GL_VERTEX_SHADER), f = glCreateShader(GL_FRAGMENT_SHADER);
             glShaderSource(v, 1, &kVs, nullptr); glCompileShader(v);
@@ -1689,7 +1695,7 @@ void smoke_flush() {   // adds the open run to its target
     }
     ++g_gl_epoch;
     glBindFramebuffer(GL_FRAMEBUFFER, g_smoke.fbo);
-    const int edge = g_smoke_mode == 2 && g_smoke.depth_tex ? 1 : 0;
+    const int edge = g_smoke_mode >= 2 && g_smoke.depth_tex ? 1 : 0;
     const GLuint prog = progs[edge];
     glUseProgram(prog);
     glUniform2f(edge ? u_scale_e : u_scale, 1.0f / float(kSceneW), 1.0f / float(kSceneH));
@@ -1699,7 +1705,7 @@ void smoke_flush() {   // adds the open run to its target
     glDisable(GL_DEPTH_TEST); glDisable(GL_STENCIL_TEST); glDisable(GL_CULL_FACE);
     glDepthMask(GL_FALSE);
     glEnablei(GL_BLEND, 0);
-    glBlendFuncSeparatei(0, GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
+    glBlendFuncSeparatei(0, GL_ONE, GL_SRC_ALPHA, GL_ZERO, GL_ONE);
     glBlendEquationSeparatei(0, GL_FUNC_ADD, GL_FUNC_ADD);
     glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
     glEnable(GL_SCISSOR_TEST);
@@ -1722,7 +1728,7 @@ GLuint smoke_begin(const LswGpuDrawRec& r, GLuint target_fbo, GLuint depth_tex, 
     if (!g_smoke.open) {
         const uint32_t w = kSceneW / g_smoke_div, h = kSceneH / g_smoke_div;
         if (g_smoke_tex.w != w) { if (g_smoke_tex.tex) { forget_fbos_of(g_smoke_tex.tex); host_tex_free(g_smoke_tex); } g_smoke_tex = host_tex_create(w, h, kDxgiRGBA8); }
-        const float z[4] = {};
+        const float z[4] = {0, 0, 0, 1};
         clear_color_tex(g_smoke_tex, z, nullptr);
         g_smoke = SmokeBatch{true, target_fbo, depth_tex, g_smoke_div, x0, y0, x1, y1, psf[4], psf[3], 0};
     } else {
@@ -2530,6 +2536,8 @@ void frame_log(const LswGpuFrame& f, uint64_t replay_ns) {
 
 PresentSrc replay() {
     { RpScope rp(RP_TAKE); gpu_frame_take(); }
+    { std::lock_guard<std::mutex> lk(g_mtx); }   // the CP thread may be waiting for the slot (lsw_frame_slot_wait)
+    g_cv.notify_all();
     LswGpuFrame& f = g_gpu_frame_render;   // replayed again if no newer frame was published
     ++g_replays;
     g_cur_swap_fb = f.swap_fb & 0x1FFFFFFFu; g_presented_direct = false;   // direct present (gl_rt.inc do_resolve)
@@ -2609,7 +2617,7 @@ PresentSrc replay() {
             const char* k = getenv("LSWTCS_GLSKIPPS"); const uint64_t key = k ? strtoull(k, nullptr, 16) : 0;
             if (key != g_skip_ps) { g_skip_ps = key; printf("[GLSKIPPS] %016llX\n", (unsigned long long)key); fflush(stdout); }
             const char* sm = getenv("LSWTCS_GLSMOKE"); int mode = sm ? atoi(sm) : 2;
-            if (mode == 9) mode = int(g_replays / 60) % 3;   // DIAG: each mode in turn, for pictures of one place
+            if (mode == 9) mode = int(g_replays / 60) % 4;   // DIAG: each mode in turn, for pictures of one place
             const char* sd = getenv("LSWTCS_GLSMOKEDIV"); const int div = sd && atoi(sd) == 4 ? 4 : 2;
             if (mode != g_smoke_mode || div != g_smoke_div) { g_smoke_mode = mode; g_smoke_div = div; printf("[GLSMOKE] now mode %d, 1/%d size\n", mode, div); fflush(stdout); }
             g_skip_ps_read = true;
@@ -2921,9 +2929,9 @@ PresentSrc replay() {
             const LswGpuDrawRec& sr = *state_rec;
             StateKey k;
             memset(&k, 0, sizeof k);   // padding too: compared with memcmp
-            k.blend[0] = r.blendcontrol;
+            k.blend[0] = sr.blendcontrol;
             for (int i = 1; i < 4; ++i) k.blend[i] = r.blend_mrt[i];
-            k.color_mask = r.color_mask; k.has_ps = r.ps_dxbc != nullptr; k.ps_rt_mask = r.ps_rt_mask;
+            k.color_mask = sr.color_mask; k.has_ps = r.ps_dxbc != nullptr; k.ps_rt_mask = r.ps_rt_mask;
             k.depthcontrol = sr.depthcontrol; k.stencil_ref = r.stencil_ref; k.sc_mode_cntl = r.sc_mode_cntl;
             k.dbg = uint32_t(gl_dbg());
             memcpy(k.viewport, sr.viewport, sizeof k.viewport);
@@ -4299,6 +4307,21 @@ bool gpu_d3d12_poll() { applet_poll(); return true; }
 // CP thread (kernel_stubs.cpp LSWTCS_CPTHREAD=1), at the SWAP packet: the same one-frame-in-flight wait and post as
 // gpu_d3d12_present, on a host thread that holds no scheduler turn. Returns 1 (a capability probe before the first
 // frame is a post too: the render thread presents what is ready, nothing before the first swap).
+// CP thread, before it publishes a frame: wait until the renderer has taken the one before. Without it, with two frames
+// in flight and the GPU as the limit, the new frame replaced the waiting one: in the gas of Cloud City Escape the game
+// made 46 frames a second and 31 were shown (2026-12-29). LSWTCS_FRAMEKEEP=0: the old replacing (live). At most 2 s, then
+// the frame is replaced as before (captures and long shader builds hold the renderer).
+extern "C" void lsw_frame_slot_wait(void) {
+    static uint32_t n = 0; static bool keep = true;
+    if (n++ % 60 == 0) { const char* e = getenv("LSWTCS_FRAMEKEEP"); keep = !(e && e[0] == '0'); }
+    if (!keep) return;
+    std::unique_lock<std::mutex> lk(g_mtx);
+    g_cv.wait_for(lk, std::chrono::seconds(2), [] {
+        if (g_frames_posted == g_frames_done) return true;   // the renderer waits for us
+        std::lock_guard<std::mutex> fl(g_gpu_frame_mtx);
+        return !g_gpu_frame_ready;
+    });
+}
 extern "C" int lsw_present_post_async(void) {
     static bool probed = false;
     if (!probed) { probed = true; return 1; }
